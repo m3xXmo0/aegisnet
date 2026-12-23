@@ -19,6 +19,7 @@ tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 aegis-types.workspace = true
 aegis-core.workspace = true
 aegis-firewall.workspace = true
