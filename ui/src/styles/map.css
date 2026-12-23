@@ -1,0 +1,109 @@
+.mapLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 16px;
+  align-items: start;
+}
+.mapPanel {
+  padding: 0;
+  overflow: hidden;
+}
+.mapPanel .panelTitle,
+.mapFoot {
+  padding: 16px;
+  flex-wrap: wrap;
+  margin: 0;
+}
+.mapFoot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+}
+.map {
+  position: relative;
+  background: radial-gradient(ellipse, #101c2e, #090d15);
+  border-block: var(--line);
+}
+.world {
+  display: block;
+  width: 100%;
+  aspect-ratio: 2;
+  cursor: grab;
+  touch-action: none;
+}
+.world:active {
+  cursor: grabbing;
+}
+.node {
+  cursor: pointer;
+  filter: drop-shadow(0 0 4px #22d3ee80);
+}
+.node:hover circle,
+.node:focus-visible circle {
+  stroke: white;
+}
+.pulse {
+  animation: pulse 2.5s ease-in-out infinite;
+  pointer-events: none;
+}
+.flow {
+  stroke-dasharray: 6 26;
+  animation: travel 2s linear infinite;
+  pointer-events: none;
+}
+@keyframes travel {
+  to {
+    stroke-dashoffset: -64;
+  }
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.15;
+    transform: scale(1.35);
+  }
+}
+.map .tooltip {
+  width: 218px;
+}
+.rankings {
+  max-height: calc(100vh - 180px);
+  overflow: auto;
+  font-size: 12px;
+  line-height: 2;
+  overflow-wrap: anywhere;
+}
+.rankings h2 {
+  margin-bottom: 8px;
+}
+.rankings > button:not(.link) {
+  display: flex;
+  justify-content: space-between;
+  position: relative;
+  padding: 11px 0;
+  width: 100%;
+  border-bottom: var(--line);
+}
+.rankings > button i {
+  position: absolute;
+  height: 2px;
+  bottom: 0;
+  background: #22d3ee99;
+  left: 0;
+}
+.rankings > button:hover {
+  color: var(--cyan);
+}
+.rankings h3 {
+  margin: 18px 0 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.rankings .link {
+  margin-top: 14px;
+}
+@media (max-width: 1130px) {
+  .mapLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
