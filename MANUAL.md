@@ -1,140 +1,142 @@
-# AegisNet — Benutzerhandbuch
+# AegisNet — User Manual
 
-Dieses Handbuch erklärt Einrichtung, tägliche Nutzung, Firewall-Regeln, Offline-GeoIP, System-Tray-Steuerung und die KI-Forensik per MCP-Server.
+**English** | [Deutsch](MANUAL.de.md)
 
----
-
-## 1. Installation & erster Start
-
-### Installation über den Windows-Installer
-1. Führe `AegisNet_0.1.0_x64-setup.exe` (im Ordner `target\release\bundle\nsis\`) aus.
-2. AegisNet wird als reguläres Windows-Programm installiert und erscheint im **Startmenü** und auf dem **Desktop** mit dem AegisNet-Icon.
-3. Du kannst das Icon wie gewohnt an die **Windows-Taskleiste** anheften.
-
-> **Wichtiger Hinweis zu anderen Firewalls:** Beende oder deinstalliere andere Drittanbieter-Firewalls (z. B. Portmaster, Fort Firewall, simplewall), bevor du AegisNet im aktiven Firewall-Modus nutzt, damit nicht zwei WFP-Filter gegeneinander arbeiten. Die normale Windows Defender Firewall kann aktiv bleiben.
-
-### Lokale Speicherorte
-- **Datenbank (SQLite WAL):** `%APPDATA%\AegisNet\aegisnet.db`
-- **Optionale GeoIP-Datenbanken:** `%APPDATA%\AegisNet\geoip\` (oder beliebiger `.mmdb`-Pfad in den Einstellungen)
+This manual covers installation, everyday usage, firewall rules and precedence, offline GeoIP setup, system tray controls, and AI network forensics via the built-in MCP server.
 
 ---
 
-## 2. Administrator-Modus vs. Standard-Modus
+## 1. Installation & First Launch
 
-Windows erlaubt Kernel-ETW-Traces und das Schreiben von WFP-Firewall-Filtern nur Prozessen mit **Administratorrechten**. AegisNet erkennt seinen Modus automatisch und zeigt ihn dauerhaft ehrlich in der Sidebar an:
+### Installing via Windows Setup
+1. Run `AegisNet_0.1.0_x64-setup.exe` (located in `target\release\bundle\nsis\`).
+2. AegisNet installs as a standard Windows desktop application with Start Menu and Desktop shortcuts.
+3. You can pin the AegisNet icon directly to your **Windows taskbar**.
 
-| Modus | Live-Verbindungen | Exakte Bytes & DNS-Domains | Aktive WFP-Blockierung |
+> **Note on other firewalls:** Quit or uninstall competing third-party firewalls (such as Portmaster, Fort Firewall, or simplewall) before enabling active enforcement in AegisNet so two WFP engines do not conflict. The built-in Windows Defender Firewall can stay enabled.
+
+### Local Data Locations
+- **Database (SQLite WAL):** `%APPDATA%\AegisNet\aegisnet.db`
+- **Optional GeoIP databases:** `%APPDATA%\AegisNet\geoip\` (or any `.mmdb` path configured in Settings)
+
+---
+
+## 2. Administrator Mode vs. Standard Mode
+
+Windows restricts kernel ETW network sessions and WFP filter writes to **Administrator** processes. AegisNet detects its privilege state automatically and reports the real enforcement status in the sidebar at all times:
+
+| Mode | Live Connections | Exact Bytes & DNS Domains | Active WFP Blocking |
 | :--- | :---: | :---: | :---: |
-| **Elevated (Administrator)** | ✅ ETW + IP Helper | ✅ Ja (Echtzeit-ETW) | ✅ Voll aktiv |
-| **Standard Mode (ohne Admin)** | ✅ IP Helper (1s-Poll) | ⚠️ Eingeschränkt | ❌ Nur Monitoring |
+| **Elevated (Administrator)** | ✅ ETW + IP Helper | ✅ Yes (real-time ETW) | ✅ Fully enforced |
+| **Standard Mode (Non-Elevated)** | ✅ IP Helper (1s poll) | ⚠️ Limited | ❌ Monitor only |
 
-### Dauerhaft als Administrator starten
-Damit du nicht jedes Mal *Rechtsklick → „Als Administrator ausführen“* klicken musst:
-1. Rechtsklick auf die **AegisNet-Verknüpfung** (Desktop oder Startmenü) → **Eigenschaften**.
-2. Reiter **Verknüpfung** → **Erweitert…** → Haken bei **„Als Administrator ausführen“** setzen → **OK**.
+### Always Launch Elevated
+To avoid right-clicking *Run as administrator* every time:
+1. Right-click the **AegisNet** shortcut (Desktop or Start Menu) → **Properties**.
+2. Open the **Shortcut** tab → **Advanced…** → check **Run as administrator** → **OK**.
 
-### Sicherheitsgarantie bei Absturz oder Beenden
-AegisNet öffnet eine **dynamische Windows-WFP-Session**. Sobald AegisNet regulär beendet wird oder unerwartet abstürzt, löscht Windows sofort alle von AegisNet gesetzten Filter. Dein PC verliert also niemals dauerhaft den Internetzugang.
+### Crash-Safe Dynamic WFP Session
+AegisNet uses a **dynamic Windows WFP session**. Whenever AegisNet exits cleanly or terminates unexpectedly, Windows automatically deletes every AegisNet filter. Your PC can never be left permanently locked out of the network.
 
 ---
 
-## 3. Die 7 Ansichten im Überblick
+## 3. Dashboard Views
 
-### 1. Overview *(Taste `1`)*
-- **KPI-Leiste:** Live-Download/Upload, Gesamtvolumen im gewählten Zeitraum, aktive Verbindungen & Apps, blockierte Versuche & ungelesene Anomalien.
-- **Echtzeit-Durchsatz-Chart:** Dual-Area-Graph (**Cyan** = Download, **Violett** = Upload) mit Hover-Tooltip (exakter Zeitstempel, Geschwindigkeit, aktive Verbindungen und geblockte Versuche im jeweiligen Intervall).
-- **Top Talkers & Live-Feed:** Die datenintensivsten Programme mit Direkt-Blockieren/Erlauben-Schalter.
+### 1. Overview *(Key `1`)*
+- **KPI Strip:** Live download/upload speed, total volume in the selected time range, active connections and apps, blocked attempts, and unread anomalies.
+- **Real-Time Throughput Chart:** Dual-area chart (**Cyan** = Download, **Violet** = Upload) with hover crosshair showing exact timestamp, throughput, active connections, and per-interval blocked attempts.
+- **Top Talkers & Live Activity:** Highest-bandwidth apps with instant quick-block/allow controls.
 
-### 2. Applications *(Taste `2`)*
-- Durchsuchbare, sortierbare Übersicht aller Programme inkl. **Hersteller**, **Authenticode-Signaturstatus**, Download/Upload, Live-Speed, Anzahl kontaktierter Domains & Länder sowie effektivem Firewall-Status.
-- **Detail-Drawer:** Klick auf eine App öffnet rechts alle Details (voller Exe-Pfad mit Kopier-Button, alle kontaktierten Domains, Verbindungen, Länder und schnelle Regel-Aktionen).
+### 2. Applications *(Key `2`)*
+- Searchable, sortable breakdown of every executable including **publisher**, **Authenticode signature status**, download/upload totals, live rate, contacted domains/countries, and effective firewall status.
+- **Detail Drawer:** Click any application to inspect its full path (with copy button), contacted domains, active and historical connections, countries, and quick rule actions.
 
-### 3. Connections *(Taste `3`)*
-- Chronologisches Verbindungsprotokoll mit Filtern für **All / Active only / Blocked / Allowed**, **Land**, **Protokoll** (`TCP`, `UDP`, `ICMP`) und Volltextsuche über App, Pfad, Domain und IP:Port.
-- Unterstützt seitenweises Nachladen über **„Load older records“** (auch jenseits von 5.000 Einträgen).
-- Direktaktionen pro Zeile: **IP blockieren** oder **gesamte App blockieren**.
+### 3. Connections *(Key `3`)*
+- Chronological connection log with filters for **All / Active only / Blocked / Allowed**, **Country**, **Protocol** (`TCP`, `UDP`, `ICMP`), and full-text search across app, path, domain, and IP:Port.
+- Supports offset pagination via **Load older records** (scales cleanly beyond 5,000 rows).
+- Row actions: **Block IP** or **Block entire app** in one click.
 
-### 4. World Map *(Taste `4`)*
-- **100 % offline** gerenderte Vektor-Weltkarte mit Zoom/Pan und animierten Verbindungsbögen.
-- Farbige Zielknoten zeigen Verkehrsaufkommen und geblockte Ziele; Klick auf einen Knoten öffnet das Regions-Panel mit den aktivsten Apps und Domains dieses Standorts sowie direktem Absprung in die gefilterten Connections.
+### 4. World Map *(Key `4`)*
+- **100% offline** vector world map with zoom/pan controls and animated connection arcs.
+- Glowing proportional nodes highlight traffic hotspots and blocked destinations; clicking any node opens a regional inspector panel listing top apps and domains with a one-click jump to filtered Connections.
 
-### 5. Firewall *(Taste `5`)*
-- **Schutzstatus-Anzeige:** Zeigt transparent den echten WFP-Status (`Active`, `Disabled`, `Monitor Only — Not Elevated` oder `WFP Unavailable` inkl. Fehlerursache) sowie eine Warnung, falls einzelne Regeln übersprungen wurden (z. B. gelöschte `.exe`).
-- **Regelliste:** Ein-/Ausschalten, Priorität, Trefferzähler (`Hits`), Ablaufstatus (`Expired`-Kennzeichnung) und Löschen (mit Bestätigung).
-- **Neue Regel (`New rule`):** Erstellt benutzerdefinierte Regeln nach **Application** (voller `.exe`-Pfad), **Domain**, **IP / CIDR** (IPv4 & IPv6) oder **Port**, optional mit Protokoll und Priorität (`0–65535`).
+### 5. Firewall *(Key `5`)*
+- **Honest Enforcement Banner:** Displays the actual Windows WFP state (`Active`, `Disabled`, `Monitor Only — Not Elevated`, or `WFP Unavailable` with the underlying error) plus a warning if any rules were skipped (for example, a missing executable).
+- **Rules Table:** Enable/disable switches, priority, hit counters, clear **Expired** badges, and delete confirmation.
+- **Create Rule (`New rule`):** Build custom rules by **Application** (full `.exe` path), **Domain**, **IP / CIDR** (IPv4 or IPv6), or **Port**, with optional protocol and priority (`0–65535`).
 
-### 6. Anomalies *(Taste `6`)*
-- Listet automatisch erkannte Sicherheits- und Telemetrie-Ereignisse:
-  - **New App First Seen** (Programm baut erstmals externen Traffic auf)
-  - **New Country Contacted** (bekannte App kontaktiert ein neues Land)
-  - **Upload Spike** (Überschreitung des MB/min-Schwellenwerts)
-  - **Unsigned App Network** (unsignierte Binary außerhalb von Windows-Systemordnern)
-  - **Suspicious Port** (ausgehende Verbindungen auf riskante Ports wie `4444`, `1337`, `6667`, `9001`, `23`, `3389`)
-- Filter nach Schweregrad und **Unread** (lädt auch ältere ungelesene Alerts zuverlässig nach).
-- **„Copy for Gemini“:** Kopiert einen fertigen Forensik-Prompt zu genau diesem Alert in die Zwischenablage.
+### 6. Anomalies *(Key `6`)*
+- Automatically surfaces local heuristic alerts:
+  - **New App First Seen** (executable opens its first external connection)
+  - **New Country Contacted** (known app reaches a country for the first time)
+  - **Upload Spike** (exceeds configured MB/min rolling threshold)
+  - **Unsigned App Network** (unsigned binary outside Windows system directories)
+  - **Suspicious Port** (outbound traffic to risky ports such as `4444`, `1337`, `6667`, `9001`, `23`, `3389`)
+- Supports severity filtering and a dedicated **Unread** filter (loads older unread alerts even beyond 200 newer entries).
+- **Copy for Gemini:** Copies a structured forensic prompt for that exact alert straight to your clipboard.
 
 ### 7. Settings
-- **Standard-Ausgangsrichtlinie** (`Allow`, `Block`, `Ask`), **Aufbewahrungsdauer** (`1–3650` Tage), **Upload-Spike-Schwelle** (`1–100000` MB/min), **GeoIP-`.mmdb`-Pfad**, Benachrichtigungs-Schalter und **MCP-Server-Aktivierung**.
-- Zeigt zusätzlich den fertigen JSON-Konfigurationsblock für `aegis-mcp.exe`.
+- Configure **Default outbound policy** (`Allow`, `Block`, `Ask`), **History retention** (`1–3650` days), **Upload spike threshold** (`1–100000` MB/min), **Offline GeoIP `.mmdb` path**, alert toggles, and **MCP server access**.
+- Includes a ready-to-copy JSON snippet for connecting `aegis-mcp.exe`.
 
 ---
 
-## 4. Firewall-Regeln, Prioritäten & Ask-to-Connect
+## 4. Firewall Rules, Precedence & Ask-to-Connect
 
-### Wie Regeln ausgewertet werden
-1. **Höhere Priorität gewinnt** (größerer Zahlenwert = höhere Priorität, unabhängig von der Erstellreihenfolge).
-2. **Bei gleicher Priorität** gilt die feste Sicherheits-Rangfolge:  
-   **`Block` > `Allow` > Session-Regel > `Ask`**.
-3. **Dual-Stack-Schutz:** IPv4-Regeln erzeugen zusätzlich korrespondierende IPv6-Filter für IPv4-mapped-IPv6-Adressen (`::ffff:0:0/96`), sodass Dual-Stack-Sockets unter Windows nicht an IPv4-Regeln vorbeirutschen.
-4. **Domain-Regeln:** Aufgelöste IPs aus ETW-DNS-Antworten werden automatisch in die WFP-Filter übernommen und laufen nach ihrer TTL wieder ab, damit sich ändernde CDN-IPs keine fremden Dienste dauerhaft blockieren.
+### Rule Evaluation Precedence
+1. **Higher priority number wins**, regardless of creation order.
+2. **At equal priority**, safety precedence applies:  
+   **`Block` > `Allow` > Session rule > `Ask`**.
+3. **Dual-Stack Coverage:** IPv4 rules automatically compile matching IPv6 ALE filters for IPv4-mapped IPv6 addresses (`::ffff:0:0/96`), preventing Windows dual-stack sockets from bypassing IPv4 rules.
+4. **Domain Rules:** IPs resolved via ETW DNS events are merged into WFP filters dynamically and expire according to their TTL so rotating CDN IPs do not linger forever.
 
-### Schnellschalter (Quick-Block / Quick-Allow)
-Klickst du in Overview, Applications oder Connections auf Blockieren/Erlauben, deaktiviert oder ersetzt AegisNet automatisch widersprechende App-/IP-Regeln der Gegenaktion, sodass ein „Allow“ nach einem vorherigen „Block“ sofort greift.
+### Quick-Block & Quick-Allow
+Using the quick toggle on Overview, Applications, or Connections automatically disables or replaces conflicting app/IP rules of the opposite action so switching from Block back to Allow takes effect immediately.
 
-### Schutz vor Aussperrung
-Beim Blockieren kritischer Windows-Systemprozesse (`System`, `svchost.exe`, `lsass.exe`, `services.exe`, `wininit.exe`) zeigt AegisNet eine ausdrückliche Sicherheitsabfrage.
+### Critical System Process Protection
+Attempting to block core Windows binaries (`System`, `svchost.exe`, `lsass.exe`, `services.exe`, `wininit.exe`) prompts for explicit confirmation first.
 
 ### Ask-to-Connect
-Ist **Ask-to-Connect** aktiv, öffnet sich bei unbekannten ausgehenden Programmen ein Entscheidungsdialog mit Prozesspfad, Signaturstatus, Ziel-Domain, IP:Port und Land:
-- **Scope:** `Entire App` (gesamtes Programm) oder `This Endpoint Only` (nur dieses Ziel).
-- **Remember permanently:** Speichert eine dauerhafte Regel in SQLite; ohne Haken gilt die Entscheidung nur für die laufende Sitzung.
+When **Ask-to-Connect** is enabled, unknown outbound executables trigger a live decision dialog displaying process path, signature state, destination domain, IP:Port, and country:
+- **Scope:** `Entire App` or `This Endpoint Only`.
+- **Remember permanently:** Persists the decision to SQLite; unchecked applies for the current session only.
 
 ---
 
-## 5. Offline-GeoIP-Datenbank einrichten *(optional)*
+## 5. Offline GeoIP Database Setup *(Optional)*
 
-AegisNet erkennt lokale Netze (`LAN` / Loopback) sowie große Infrastruktur-/CDN-Bereiche (Cloudflare, Google, AWS, Microsoft, Fastly, Akamai u. a.) bereits ab Werk.  
-Für präzise weltweite Stadt- und ASN-Daten:
+Out of the box, AegisNet classifies private/local networks (`LAN` / loopback) and major cloud/CDN ranges (Cloudflare, Google, AWS, Microsoft, Fastly, Akamai, etc.).  
+For full city-level and ASN accuracy worldwide:
 
-1. Lade dir eine kostenlose MMDB-Datei herunter, z. B. **MaxMind GeoLite2-City** (`GeoLite2-City.mmdb`) oder **DB-IP City Lite** (`dbip-city-lite-*.mmdb`).
-2. Lege die `.mmdb`-Datei in `%APPDATA%\AegisNet\geoip\` ab **oder** trage den vollständigen Pfad unter **Settings → Offline GeoIP database** ein und klicke auf **Save changes**.
+1. Download a free MMDB file such as **MaxMind GeoLite2-City** (`GeoLite2-City.mmdb`) or **DB-IP City Lite** (`dbip-city-lite-*.mmdb`).
+2. Place the `.mmdb` file in `%APPDATA%\AegisNet\geoip\` **or** enter its full path under **Settings → Offline GeoIP database** and click **Save changes**.
 
 ---
 
-## 6. System Tray & Tastenkürzel
+## 6. System Tray & Keyboard Shortcuts
 
-### System Tray (Taskleisten-Infobereich)
-- **Linksklick auf das AegisNet-Icon:** Fenster anzeigen / verstecken.
-- **Rechtsklick-Menü:**
+### System Tray
+- **Left-click tray icon:** Show or hide the AegisNet window.
+- **Right-click menu:**
   - *Show / Hide AegisNet*
-  - *Firewall* (sofort an/aus — synchronisiert sich live mit dem offenen Fenster)
-  - *Ask-to-Connect* (sofort an/aus)
-  - *Quit* (beendet AegisNet sauber und entfernt die dynamische WFP-Session)
+  - *Firewall* (toggles live and syncs immediately with the dashboard)
+  - *Ask-to-Connect* (toggles live and syncs immediately)
+  - *Quit* (cleanly stops ETW telemetry and tears down the dynamic WFP session)
 
-### Tastenkürzel im Dashboard
-| Taste | Aktion |
+### Keyboard Shortcuts
+| Shortcut | Action |
 | :--- | :--- |
-| `1` bis `6` | Zwischen den Hauptansichten wechseln (`Overview` bis `Anomalies`) |
-| `/` oder `Ctrl + K` | Globale Suche fokussieren |
-| `Esc` | Aktiven Dialog oder Detail-Drawer schließen |
+| `1` – `6` | Switch between primary views (`Overview` through `Anomalies`) |
+| `/` or `Ctrl + K` | Focus global search |
+| `Esc` | Close active dialog or detail drawer |
 
 ---
 
-## 7. KI-Forensik über den MCP-Server (`aegis-mcp.exe`)
+## 7. AI Forensics via MCP Server (`aegis-mcp.exe`)
 
-AegisNet bringt einen eigenen **Read-Only-MCP-Server** mit (`target\release\aegis-mcp.exe`). Er greift niemals schreibend auf die Datenbank oder Firewall zu und respektiert den Schalter **Enable MCP server** in den AegisNet-Einstellungen (ist er deaktiviert, blockt der MCP-Server jeden Datenzugriff).
+AegisNet ships a standalone **read-only MCP server** (`target\release\aegis-mcp.exe`). It never modifies the database or firewall rules and respects the **Enable MCP server** toggle in Settings (when disabled, all data access is refused).
 
-### Einbindung in Antigravity / Gemini
+### Connecting to Antigravity / Gemini
 ```json
 {
   "mcpServers": {
@@ -146,36 +148,36 @@ AegisNet bringt einen eigenen **Read-Only-MCP-Server** mit (`target\release\aegi
 }
 ```
 
-### Verfügbare MCP-Tools
-| Tool | Beschreibung |
+### Exposed MCP Tools
+| Tool | Description |
 | :--- | :--- |
-| `get_network_overview` | Gesamt-Upload/Download, aktive & blockierte Verbindungen, Anzahl Apps, ungelesene Anomalien & Firewall-Status für ein Zeitfenster (`15m`, `1h`, `24h`, `7d`, `30d`, `all`) |
-| `get_top_bandwidth_apps` | Rangliste der Apps nach `total`, `upload` oder `download` inkl. Signatur- & Firewall-Status |
-| `query_connections` | Forensische Suche über gespeicherte Verbindungen (Filter: `range`, `search`, `app_name`, `country_code`, `action`, `limit`, `offset`) |
-| `get_geo_breakdown` | Zeitfenster-exakte Traffic-Aufschlüsselung nach Land & ASN |
-| `list_anomalies` | Sicherheits- und Telemetrie-Alerts (optional `unacknowledged_only: true`) |
-| `list_firewall_rules` | Aktive oder alle gespeicherten Firewall-Regeln nach Priorität |
-| `explain_host` | Vollständiges Dossier zu einer IP oder Domain (alle lokalen Apps, Subdomains, ausgetauschte Bytes, Erst-/Letztkontakt, Länder, ASNs & zugehörige Alerts) |
+| `get_network_overview` | Total upload/download bytes, active & blocked connections, app count, unread anomalies, and firewall state for a time range (`15m`, `1h`, `24h`, `7d`, `30d`, `all`) |
+| `get_top_bandwidth_apps` | Top applications ranked by `total`, `upload`, or `download` with publisher, signature, and firewall status |
+| `query_connections` | Forensic connection search (`range`, `search`, `app_name`, `country_code`, `action`, `limit`, `offset`) |
+| `get_geo_breakdown` | Window-accurate traffic breakdown grouped by country and ASN |
+| `list_anomalies` | Recent security and telemetry alerts (supports `unacknowledged_only: true`) |
+| `list_firewall_rules` | Stored or currently enforced firewall rules ordered by priority |
+| `explain_host` | Full dossier for an IP or domain (every local app that contacted it, subdomains, total bytes, first/last contact, countries, ASNs, and alerts) |
 
-### Verfügbare MCP-Ressourcen
-- `aegisnet://overview` — 24h-Netzwerkübersicht
-- `aegisnet://anomalies` — Aktuelle Sicherheits- & Telemetrie-Alerts
-- `aegisnet://firewall-rules` — Alle gespeicherten Firewall-Regeln
+### Exposed MCP Resources
+- `aegisnet://overview` — 24-hour network overview
+- `aegisnet://anomalies` — Recent security and telemetry alerts
+- `aegisnet://firewall-rules` — All stored firewall rules
 
-### Beispiel-Fragen an Gemini
-- *„Welche Programme haben in den letzten 24 Stunden am meisten Daten hochgeladen?“*
-- *„Erklär mir den Host `telemetry.example.com` — welche Apps haben ihn wann kontaktiert?“*
-- *„Zeig mir alle ungelesenen Anomalien und ob unsignierte Apps ins Ausland gefunkt haben.“*
+### Example Prompts for Gemini
+- *"Which applications uploaded the most data in the last 24 hours?"*
+- *"Explain host `telemetry.example.com` — which local apps contacted it and when?"*
+- *"List all unread anomalies and tell me if any unsigned apps connected abroad."*
 
 ---
 
-## 8. Fehlerbehebung & FAQ
+## 8. Troubleshooting & FAQ
 
-- **Die Sidebar zeigt „Monitor Only — Not Elevated“:**  
-  AegisNet wurde ohne Administratorrechte gestartet. Schließe AegisNet über das System Tray (*Quit*) und starte es **als Administrator**.
-- **Die Sidebar zeigt „WFP Unavailable“:**  
-  Der Windows-Dienst *Basisfiltermodul (`BFE`)* ist gestoppt oder eine andere Firewall blockiert WFP-Zugriffe. Prüfe in `services.msc`, ob `BFE` läuft, und beende konkurrierende Firewalls.
-- **Keine Domain-Namen, nur IP-Adressen sichtbar:**  
-  Domain-Korrelation nutzt das Windows-ETW-Ereignisprotokoll (`Microsoft-Windows-DNS-Client`, erfordert Admin-Rechte). Nutzt ein Browser eigenes **DNS-over-HTTPS (DoH)**, umgeht er den Windows-DNS-Client — schalte browser-internes DoH bei Bedarf aus, um Domains auch dort zu sehen.
-- **Datenbank sichern oder zurücksetzen:**  
-  Beende AegisNet über *Quit* im Tray und kopiere bzw. lösche `%APPDATA%\AegisNet\aegisnet.db` (inkl. eventueller `-wal`/`-shm`-Dateien). Beim nächsten Start legt AegisNet automatisch eine frische Datenbank an.
+- **Sidebar shows "Monitor Only — Not Elevated":**  
+  AegisNet was started as a standard user. Exit via the system tray (*Quit*) and launch AegisNet **as Administrator**.
+- **Sidebar shows "WFP Unavailable":**  
+  The Windows *Base Filtering Engine (`BFE`)* service may be stopped, or another firewall is conflicting with WFP. Verify `BFE` is running in `services.msc` and exit competing firewalls.
+- **Only IP addresses appear, no domain names:**  
+  Domain resolution relies on Windows ETW (`Microsoft-Windows-DNS-Client`, requires Administrator rights). If a browser uses its own built-in **DNS-over-HTTPS (DoH)**, it bypasses the Windows DNS client; disable browser-level DoH if you want full domain visibility.
+- **Backing up or resetting the database:**  
+  Exit AegisNet via *Quit* in the tray, then back up or delete `%APPDATA%\AegisNet\aegisnet.db` (along with any `-wal`/`-shm` sidecar files). AegisNet creates a fresh database on the next launch.
