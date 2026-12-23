@@ -357,7 +357,13 @@ fn live_engine_feeds_the_database() {
         state.tick();
     }
     assert!(find().unwrap().is_active);
-    let overview = state.overview(TimeRange::Last15Min).unwrap();
+    let mut overview = state.overview(TimeRange::Last15Min).unwrap();
+    while overview.series.is_empty() {
+        assert!(Instant::now() < deadline, "no throughput sample arrived");
+        std::thread::sleep(Duration::from_millis(100));
+        state.tick();
+        overview = state.overview(TimeRange::Last15Min).unwrap();
+    }
     assert!(!overview.series.is_empty());
 
     state.shutdown();
