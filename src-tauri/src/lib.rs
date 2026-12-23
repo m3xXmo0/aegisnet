@@ -1,33 +1,117 @@
+//! The AegisNet desktop app: wires the engines to the dashboard and the system tray.
+
 pub mod commands;
+pub mod state;
+mod tray;
 
-use std::sync::Arc;
-use commands::AppState;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+use aegis_types::events;
+use anyhow::{Context, Result};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+
+use state::{AppState, Tick};
+
+const MAIN_WINDOW: &str = "main";
+const TICK: Duration = Duration::from_secs(1);
+
+pub fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("aegis=debug,aegisnet=debug")
         .init();
 
-    let state = Arc::new(AppState::new_scaffold());
+    let app = commands::register(tauri::Builder::default())
+        // A second launch ends inside `build`, before it could take over the database, the ETW
+        // session or the firewall of the first one.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            tray::show_window(app);
+        }))
+        .setup(|app| Ok(tray::create(app)?))
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .on_page_load(|webview, page| {
+            if page.event() == PageLoadEvent::Finished {
+                webview.state::<Arc<AppState>>().replay_prompts();
+            }
+        })
+        .build(tauri::generate_context!())?;
 
-    tauri::Builder::default()
-        .manage(state)
-        .invoke_handler(tauri::generate_handler![
-            commands::get_overview,
-            commands::get_connections,
-            commands::get_app_summaries,
-            commands::get_geo_nodes,
-            commands::list_firewall_rules,
-            commands::create_firewall_rule,
-            commands::toggle_firewall_rule,
-            commands::delete_firewall_rule,
-            commands::list_anomalies,
-            commands::acknowledge_anomaly,
-            commands::respond_ask_to_connect,
-            commands::get_settings,
-            commands::update_settings,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running AegisNet Tauri application");
+    let enforce = aegis_core::is_process_elevated();
+    let state = Arc::new(AppState::open(&database_path()?, enforce)?);
+    app.manage(Arc::clone(&state));
+    state.start()?;
+
+    let (stop, stopped) = mpsc::channel();
+    let ticker = std::thread::Builder::new().name("aegis-ticker".to_owned());
+    let (handle, ticking) = (app.handle().clone(), Arc::clone(&state));
+    let ticker = ticker.spawn(move || run_ticker(&handle, &ticking, &stopped))?;
+
+    let mut running = Some((stop, ticker));
+    app.run(move |_, event| {
+        if let RunEvent::Exit = event {
+            if let Some((stop, ticker)) = running.take() {
+                drop(stop);
+                if ticker.join().is_err() {
+                    tracing::error!("the ticker thread panicked");
+                }
+                state.shutdown();
+            }
+        }
+    });
+    Ok(())
+}
+
+/// `%APPDATA%\AegisNet\aegisnet.db`, where `aegis-mcp` looks for it too.
+fn database_path() -> Result<PathBuf> {
+    let app_data = std::env::var_os("APPDATA").context("APPDATA is not set")?;
+    Ok(Path::new(&app_data).join("AegisNet").join("aegisnet.db"))
+}
+
+/// Ticks once per second until the sender is dropped.
+///
+/// It must never wait for the main thread, which joins this one on exit.
+fn run_ticker(app: &AppHandle, state: &AppState, stopped: &Receiver<()>) {
+    let mut next = Instant::now();
+    loop {
+        // Counted from the previous deadline: ticking slower than the sampler would lose samples.
+        next = (next + TICK).max(Instant::now());
+        let wait = next.saturating_duration_since(Instant::now());
+        if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+        publish(app, &state.tick());
+    }
+}
+
+fn publish(app: &AppHandle, tick: &Tick) {
+    let mut result = Ok(());
+    if let Some(sample) = &tick.sample {
+        result = result.and(app.emit(events::THROUGHPUT_TICK, sample));
+    }
+    for connection in &tick.connections {
+        result = result.and(app.emit(events::CONNECTION_UPSERT, connection));
+    }
+    for alert in &tick.alerts {
+        result = result.and(app.emit(events::ANOMALY_ALERT, alert));
+    }
+    for prompt in &tick.prompts {
+        result = result.and(app.emit(events::ASK_TO_CONNECT, prompt));
+    }
+    if let Err(error) = result {
+        tracing::warn!(%error, "sending events to the dashboard failed");
+    }
+    // Nobody can answer a prompt in a window that is hidden in the tray.
+    if !tick.prompts.is_empty() {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+            let _ = window.show();
+        }
+    }
 }

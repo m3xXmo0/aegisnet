@@ -469,9 +469,7 @@ mod tests {
             domain: "a.test".to_owned(),
             addresses: vec!["203.0.113.7".parse().unwrap()],
         };
-        engine
-            .shared
-            .on_capture(CaptureEvent::Dns(answer.clone()));
+        engine.shared.on_capture(CaptureEvent::Dns(answer.clone()));
         assert_eq!(received.try_recv(), Ok(answer.clone()));
         assert_eq!(
             engine.shared.dns.lookup(answer.addresses[0]).as_deref(),
