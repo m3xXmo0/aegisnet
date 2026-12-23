@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target
+Cargo.lock
+crates/*/target
+src-tauri/target
+src-tauri/gen
+
+# Node / Vite / UI
+node_modules/
+ui/node_modules/
+ui/dist/
+.pnpm-store/
+
+# Local runtime databases & GeoIP files
+*.db
+*.db-wal
+*.db-shm
+*.mmdb
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json

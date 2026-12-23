@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-types",
+    "crates/aegis-core",
+    "crates/aegis-firewall",
+    "crates/aegis-storage",
+    "crates/aegis-mcp",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["AegisNet Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+aegis-types = { path = "crates/aegis-types" }
+aegis-core = { path = "crates/aegis-core" }
+aegis-firewall = { path = "crates/aegis-firewall" }
+aegis-storage = { path = "crates/aegis-storage" }

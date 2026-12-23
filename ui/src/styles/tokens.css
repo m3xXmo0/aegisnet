@@ -1,0 +1,97 @@
+@layer base, theme, components, utilities;
+
+@layer theme {
+  :root {
+    color-scheme: dark;
+
+    /* Palette — GlassWire / Linear / Vercel dark telemetry aesthetic */
+    --bg-canvas: #090a0f;
+    --bg-surface: #0f1118;
+    --bg-elevated: #151823;
+    --bg-hover: #1b1f2e;
+
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.14);
+
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+
+    /* Semantic Telemetry Accents */
+    --accent-primary: #3b82f6;
+    --accent-download: #22d3ee;
+    --accent-upload: #a855f7;
+    --accent-allow: #10b981;
+    --accent-warn: #f59e0b;
+    --accent-block: #ef4444;
+
+    /* Typography & Radii */
+    --font-sans: 'Inter', 'Segoe UI Variable', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+
+    /* Native browser UI theming */
+    accent-color: var(--accent-primary);
+    scrollbar-color: #334155 #0f1118;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    block-size: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  code,
+  pre,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .aegis-shell {
+    display: grid;
+    grid-template-columns: 232px 1fr;
+    block-size: 100%;
+  }
+
+  .aegis-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 20px 14px;
+    background-color: var(--bg-surface);
+    border-inline-end: 1px solid var(--border-subtle);
+  }
+
+  .aegis-main {
+    overflow: auto;
+    padding: 24px 28px;
+  }
+
+  .aegis-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+  }
+}

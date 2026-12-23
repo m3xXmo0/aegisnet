@@ -1,0 +1,13 @@
+{
+  "name": "aegisnet-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev:ui": "pnpm --dir ui dev",
+    "build:ui": "pnpm --dir ui build",
+    "typecheck:ui": "pnpm --dir ui typecheck",
+    "test:ui": "pnpm --dir ui test",
+    "tauri:dev": "pnpm --dir ui tauri dev",
+    "tauri:build": "pnpm --dir ui tauri build"
+  }
+}
