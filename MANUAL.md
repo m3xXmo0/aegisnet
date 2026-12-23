@@ -141,7 +141,7 @@ AegisNet ships a standalone **read-only MCP server** (`target\release\aegis-mcp.
 {
   "mcpServers": {
     "aegisnet": {
-      "command": "D:\\projekte\\aegisnet\\target\\release\\aegis-mcp.exe",
+      "command": "C:\\Path\\To\\aegis-mcp.exe",
       "args": []
     }
   }

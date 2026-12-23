@@ -41,10 +41,11 @@ aegisnet/
 ## Schnellstart
 
 ### Fertigen Windows-Installer nutzen
-Nach dem Build liegt der Installer unter:
-- `target\release\bundle\nsis\AegisNet_0.1.0_x64-setup.exe`
+Lade `AegisNet_0.1.0_x64-setup.exe` über die [GitHub-Releases](../../releases) herunter (oder baue den Installer lokal unter `target\release\bundle\nsis\`).
 
 Einfach installieren und für volle ETW-Bytecounts + aktive WFP-Firewall **als Administrator** starten (Details siehe [MANUAL.de.md](MANUAL.de.md)).
+
+> **Beta- & Windows-SmartScreen-Hinweis:** AegisNet befindet sich im **Beta-Stadium (`v0.1.0-beta`)** und die Release-Binaries sind ohne kommerzielles EV-Code-Signing-Zertifikat unsigniert. Windows Defender SmartScreen zeigt beim ersten Start daher ggf. eine Warnung („Unbekannter Herausgeber“) — klicke auf **Weitere Informationen → Trotzdem ausführen** oder baue die App direkt aus dem Quellcode.
 
 ### Aus dem Quellcode bauen
 
@@ -94,7 +95,7 @@ Trage `aegis-mcp.exe` als lokalen `stdio`-MCP-Server ein (liest automatisch `%AP
 {
   "mcpServers": {
     "aegisnet": {
-      "command": "D:\\projekte\\aegisnet\\target\\release\\aegis-mcp.exe",
+      "command": "C:\\Pfad\\Zu\\aegis-mcp.exe",
       "args": []
     }
   }

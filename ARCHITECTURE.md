@@ -48,20 +48,18 @@ It replaces paid "investigative" network tools (Portmaster Plus, GlassWire) with
 
 ---
 
-## Parallel Ownership Boundaries (Conflict-Free Worktrees)
+## Crate & Module Responsibilities
 
-To allow **Claude Code (Opus 5.6)** and **Codex** to work concurrently in separate Git worktrees without merge conflicts:
-
-| Path | Owner | Purpose |
-| :--- | :--- | :--- |
-| `crates/aegis-types/` | **FROZEN CONTRACT** | Shared Rust DTOs, enums, event names (do not break without syncing `ui/src/types/ipc.ts`) |
-| `ui/src/types/ipc.ts` | **FROZEN CONTRACT** | 1:1 TypeScript mirror of `aegis-types` |
-| `crates/aegis-core/` | **Opus 5.6** | Windows ETW network/DNS collector, IP Helper fallback, Process/WinTrust resolver, GeoIP, Anomaly engine |
-| `crates/aegis-firewall/` | **Opus 5.6** | User-Mode WFP (`fwpuclnt.dll`) firewall engine, rule evaluator, Ask-to-Connect queue |
-| `crates/aegis-storage/` | **Opus 5.6** | SQLite WAL time-series database, batch writer, retention, rollup queries |
-| `crates/aegis-mcp/` | **Opus 5.6** | JSON-RPC 2.0 MCP server over stdio exposing forensic tools to Gemini |
-| `src-tauri/` | **Opus 5.6** | Wires real Rust engines into `AppState`, emits Tauri events, system tray |
-| `ui/` (except `src/types/ipc.ts`) | **Codex** | Complete GlassWire/Vercel/Linear Dark-Mode Analytics UI, World Map, Firewall UI, Mock telemetry engine, Vitest tests |
+| Path | Responsibility |
+| :--- | :--- |
+| `crates/aegis-types/` | Shared Rust DTOs, enums, IPC payloads, and event constants (kept 1:1 with `ui/src/types/ipc.ts`) |
+| `ui/src/types/ipc.ts` | 1:1 TypeScript mirror of `aegis-types` |
+| `crates/aegis-core/` | Windows ETW network/DNS collector, IP Helper fallback, Process/Authenticode resolver, GeoIP, Anomaly engine |
+| `crates/aegis-firewall/` | User-Mode WFP (`fwpuclnt.dll`) dynamic session, dual-stack rule compiler, DNS-TTL tracking, Ask-to-Connect queue |
+| `crates/aegis-storage/` | SQLite WAL time-series database, batch writer, hourly rollups, pagination, retention |
+| `crates/aegis-mcp/` | Standalone read-only JSON-RPC 2.0 MCP server over stdio exposing forensic tools to AI assistants |
+| `src-tauri/` | Tauri 2 desktop shell wiring live Rust engines to atomic IPC commands, events, and Windows System Tray |
+| `ui/` | React 19 + TypeScript + Vite dark-mode analytics dashboard, offline GeoIP world map, and Vitest test suite |
 
 ---
 

@@ -9,6 +9,7 @@ src-tauri/gen
 node_modules/
 ui/node_modules/
 ui/dist/
+*.tsbuildinfo
 .pnpm-store/
 
 # Local runtime databases & GeoIP files

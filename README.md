@@ -41,10 +41,11 @@ aegisnet/
 ## Quick Start
 
 ### Using the Windows Installer
-After building, the NSIS setup installer is located at:
-- `target\release\bundle\nsis\AegisNet_0.1.0_x64-setup.exe`
+Download `AegisNet_0.1.0_x64-setup.exe` from the [GitHub Releases](../../releases) page (or build it locally into `target\release\bundle\nsis\`).
 
 Install normally and launch **as Administrator** for full ETW byte accounting and active WFP firewall enforcement (see [MANUAL.md](MANUAL.md) for details).
+
+> **Beta & Windows SmartScreen Notice:** AegisNet is currently in **beta (`v0.1.0-beta`)** and its release binaries are not signed with a commercial EV code-signing certificate. Windows Defender SmartScreen may show an "Unknown publisher" warning on first run — click **More info → Run anyway**, or build directly from source below.
 
 ### Building from Source
 
@@ -94,7 +95,7 @@ Register `aegis-mcp.exe` as a local `stdio` MCP server (reads `%APPDATA%\AegisNe
 {
   "mcpServers": {
     "aegisnet": {
-      "command": "D:\\projekte\\aegisnet\\target\\release\\aegis-mcp.exe",
+      "command": "C:\\Path\\To\\aegis-mcp.exe",
       "args": []
     }
   }
