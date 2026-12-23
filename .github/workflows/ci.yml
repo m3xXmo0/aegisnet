@@ -17,6 +17,8 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -42,7 +44,8 @@ jobs:
           pnpm --dir ui test
           pnpm --dir ui build
 
-      - name: Rust tests & Clippy
-        run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: Rust Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
