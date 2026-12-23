@@ -1,0 +1,466 @@
+//! The firewall controller: owns rules, prompts and the WFP session.
+
+use crate::ask_queue::{decision_target, AskQueue};
+use crate::dns::DomainIndex;
+use crate::error::FirewallError;
+use crate::rules::{compile, evaluate, normalize_domain, FilterSpec, StoredRule};
+use crate::FirewallEngine;
+use aegis_types::{
+    AskToConnectDecision, AskToConnectPrompt, ConnectionRecord, CreateFirewallRuleRequest,
+    Direction, FirewallRule, RuleAction,
+};
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::sync::broadcast;
+
+const DEFAULT_PRIORITY: u16 = 100;
+
+/// Where compiled filters go. WFP in production, a fake in tests.
+pub(crate) trait FilterBackend: Send {
+    /// Atomically replaces the active filters with `desired`; on error the previous set stays.
+    /// Returns the ids of rules whose executable does not exist (yet).
+    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>, FirewallError>;
+}
+
+pub(crate) type OpenBackend =
+    Box<dyn Fn() -> Result<Box<dyn FilterBackend>, FirewallError> + Send + Sync + 'static>;
+
+/// Startup state, normally loaded from `aegis-storage`.
+#[derive(Debug, Clone)]
+pub struct FirewallConfig {
+    /// Without elevation rules are managed and evaluated but not enforced.
+    pub is_elevated: bool,
+    pub enabled: bool,
+    pub ask_to_connect_enabled: bool,
+    pub rules: Vec<FirewallRule>,
+}
+
+/// Whether the rules are really being enforced, and why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EnforcementStatus {
+    /// Enforced through WFP, except for the listed rules: their executable does not exist or
+    /// their stored definition is invalid.
+    Active { skipped_rule_ids: Vec<String> },
+    /// Turned off by the user.
+    Disabled,
+    /// Dry run: restart as Administrator to enforce rules.
+    NotElevated,
+    /// Elevated, but WFP could not be used. [`AegisFirewall::maintain`] retries.
+    Unavailable { reason: String },
+}
+
+/// The policy's answer for one connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Verdict {
+    /// `Ask` raises a prompt unless the executable is unknown or the queue is full; the
+    /// connection itself is not held back.
+    pub action: RuleAction,
+    /// The deciding rule, or `None` if nothing matched.
+    pub rule_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct Policy {
+    enabled: bool,
+    rules: Vec<StoredRule>,
+}
+
+struct State {
+    policy: Policy,
+    ask_enabled: bool,
+    dns: DomainIndex,
+    queue: AskQueue,
+    backend: Option<Box<dyn FilterBackend>>,
+    /// Why the current policy is not enforced although it should be.
+    problem: Option<String>,
+    /// Stored rules that failed validation at startup.
+    invalid: Vec<String>,
+    /// Rules the backend could not apply.
+    skipped: BTreeSet<String>,
+}
+
+/// User-mode WFP firewall. Dropping it ends enforcement and removes all of its filters.
+///
+/// Calls block on the Windows filter engine for a few milliseconds; from async code use
+/// `spawn_blocking`.
+pub struct AegisFirewall {
+    is_elevated: bool,
+    open_backend: OpenBackend,
+    state: Mutex<State>,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(windows)]
+fn open_wfp() -> Result<Box<dyn FilterBackend>, FirewallError> {
+    Ok(Box::new(crate::wfp::WfpSession::open()?))
+}
+
+#[cfg(not(windows))]
+fn open_wfp() -> Result<Box<dyn FilterBackend>, FirewallError> {
+    Err(FirewallError::Unsupported)
+}
+
+impl AegisFirewall {
+    /// Starts the firewall. Never fails: check [`Self::enforcement_status`] for problems.
+    pub fn new(config: FirewallConfig) -> Self {
+        Self::with_backend(config, Box::new(open_wfp))
+    }
+
+    pub(crate) fn with_backend(config: FirewallConfig, open_backend: OpenBackend) -> Self {
+        let mut invalid = Vec::new();
+        let mut rules = Vec::new();
+        for rule in config.rules {
+            let id = rule.id.clone();
+            match StoredRule::new(rule, false) {
+                Ok(rule) => rules.push(rule),
+                Err(error) => {
+                    tracing::error!(rule_id = %id, %error, "ignoring stored firewall rule");
+                    invalid.push(id);
+                }
+            }
+        }
+        let firewall = Self {
+            is_elevated: config.is_elevated,
+            open_backend,
+            state: Mutex::new(State {
+                policy: Policy {
+                    enabled: config.enabled,
+                    rules,
+                },
+                ask_enabled: config.ask_to_connect_enabled,
+                dns: DomainIndex::default(),
+                queue: AskQueue::new(),
+                backend: None,
+                problem: None,
+                invalid,
+                skipped: BTreeSet::new(),
+            }),
+        };
+        if !config.is_elevated {
+            tracing::warn!("not elevated: firewall rules are evaluated but not enforced");
+        }
+        if let Err(error) = firewall.sync(&mut firewall.lock(), now_ms()) {
+            tracing::error!(%error, "applying the stored firewall rules failed");
+        }
+        firewall
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Every update either completes or is rolled back, so a poisoned state is still valid.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Brings WFP in line with the policy. A filter engine that cannot be opened only sets
+    /// `problem`; rejected filters are an error and leave the previous filters active.
+    fn sync(&self, state: &mut State, now: i64) -> Result<(), FirewallError> {
+        state.problem = None;
+        if !self.is_elevated {
+            return Ok(());
+        }
+        if !state.policy.enabled {
+            // Closing the session removes every filter and, unlike deleting them, cannot fail.
+            state.backend = None;
+            state.skipped.clear();
+            return Ok(());
+        }
+        let desired = compile(&state.policy.rules, &state.dns, now);
+        let mut reopened = false;
+        loop {
+            let backend = match &mut state.backend {
+                Some(backend) => backend,
+                none => match (self.open_backend)() {
+                    Ok(backend) => none.insert(backend),
+                    Err(error) => {
+                        tracing::error!(%error, "firewall rules are not being enforced");
+                        state.problem = Some(error.to_string());
+                        return Ok(());
+                    }
+                },
+            };
+            match backend.sync(&desired) {
+                Ok(skipped) => {
+                    if skipped != state.skipped && !skipped.is_empty() {
+                        tracing::warn!(rules = ?skipped, "executables not found, rules inactive");
+                    }
+                    state.skipped = skipped;
+                    return Ok(());
+                }
+                Err(error) => {
+                    if error.is_session_lost() {
+                        state.backend = None;
+                        if !reopened {
+                            tracing::warn!(%error, "WFP session lost, reopening");
+                            reopened = true;
+                            continue;
+                        }
+                    }
+                    state.problem = Some(error.to_string());
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Applies a policy change, undoing it if the filter engine rejects it.
+    fn update<T>(
+        &self,
+        state: &mut State,
+        change: impl FnOnce(&mut Policy) -> Result<T, FirewallError>,
+    ) -> Result<T, FirewallError> {
+        let previous = state.policy.clone();
+        let previous_problem = state.problem.clone();
+        let now = now_ms();
+        let result = change(&mut state.policy)?;
+        if let Err(error) = self.sync(state, now) {
+            state.policy = previous;
+            if state.backend.is_some() {
+                state.problem = previous_problem;
+            }
+            return Err(error);
+        }
+        // Drop prompts that the new policy already answers.
+        let State {
+            policy, dns, queue, ..
+        } = state;
+        queue.retain(|prompt| {
+            policy.enabled
+                && evaluate(&policy.rules, &prompt.into(), dns, now)
+                    .is_none_or(|i| policy.rules[i].rule.action == RuleAction::Ask)
+        });
+        Ok(result)
+    }
+
+    pub fn enforcement_status(&self) -> EnforcementStatus {
+        let state = self.lock();
+        if !state.policy.enabled {
+            EnforcementStatus::Disabled
+        } else if !self.is_elevated {
+            EnforcementStatus::NotElevated
+        } else if let Some(reason) = state.problem.clone() {
+            EnforcementStatus::Unavailable { reason }
+        } else {
+            let skipped = state.invalid.iter().chain(&state.skipped);
+            EnforcementStatus::Active {
+                skipped_rule_ids: skipped.cloned().collect(),
+            }
+        }
+    }
+
+    pub fn ask_to_connect_enabled(&self) -> bool {
+        self.lock().ask_enabled
+    }
+
+    /// Turning this off discards pending prompts.
+    pub fn set_ask_to_connect_enabled(&self, enabled: bool) {
+        let mut state = self.lock();
+        state.ask_enabled = enabled;
+        if !enabled {
+            state.queue.retain(|_| false);
+        }
+    }
+
+    /// Receives every new prompt once, for forwarding as `events::ASK_TO_CONNECT`. A receiver
+    /// that lags behind can catch up with [`FirewallEngine::pending_prompts`].
+    pub fn subscribe_prompts(&self) -> broadcast::Receiver<AskToConnectPrompt> {
+        self.lock().queue.subscribe()
+    }
+
+    /// Evaluates a connection, counts the rule hit and raises an Ask-to-Connect prompt if
+    /// needed. Call once per new connection. In dry-run mode a `Block` verdict means "would be
+    /// blocked", see [`Self::enforcement_status`].
+    pub fn observe_connection(&self, conn: &ConnectionRecord) -> Verdict {
+        let mut state = self.lock();
+        let State {
+            policy,
+            dns,
+            queue,
+            ask_enabled,
+            ..
+        } = &mut *state;
+        let now = now_ms();
+        let allow = Verdict {
+            action: RuleAction::Allow,
+            rule_id: None,
+        };
+        if !policy.enabled {
+            return allow;
+        }
+        let verdict = match evaluate(&policy.rules, &conn.into(), dns, now) {
+            Some(index) => {
+                let rule = &mut policy.rules[index].rule;
+                rule.hit_count += 1;
+                Verdict {
+                    action: rule.action,
+                    rule_id: Some(rule.id.clone()),
+                }
+            }
+            None if *ask_enabled && conn.direction == Direction::Outbound => Verdict {
+                action: RuleAction::Ask,
+                rule_id: None,
+            },
+            None => allow,
+        };
+        if verdict.action == RuleAction::Ask {
+            queue.enqueue(conn, now);
+        }
+        verdict
+    }
+
+    /// Feeds a DNS answer from the telemetry engine; extends the filters of rules for `domain`.
+    ///
+    /// WFP only sees addresses, so other sites behind the same address (shared CDNs) are matched
+    /// too, and a connection opened before this call is not covered by a brand-new address.
+    pub fn on_dns_resolved(&self, domain: &str, ips: &[IpAddr]) -> Result<(), FirewallError> {
+        let domain = normalize_domain(domain)?;
+        let mut state = self.lock();
+        let State { policy, dns, .. } = &mut *state;
+        let in_use = |name: &str| policy.rules.iter().any(|r| r.domain() == Some(name));
+        if dns.record(&domain, ips, in_use) && in_use(&domain) {
+            self.sync(&mut state, now_ms())?;
+        }
+        Ok(())
+    }
+
+    /// Lifts expired rules, activates rules whose executable has appeared and recovers a lost
+    /// WFP session. Call periodically, e.g. every 10 seconds.
+    pub fn maintain(&self) -> Result<(), FirewallError> {
+        self.sync(&mut self.lock(), now_ms())
+    }
+}
+
+fn new_rule(req: CreateFirewallRuleRequest) -> FirewallRule {
+    FirewallRule {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: req.name,
+        enabled: true,
+        action: req.action,
+        target: req.target,
+        priority: req.priority.unwrap_or(DEFAULT_PRIORITY),
+        notes: req.notes,
+        hit_count: 0,
+        created_at_ms: now_ms(),
+        expires_at_ms: req.expires_at_ms,
+    }
+}
+
+/// Position of a listed rule; session rules are not addressable.
+fn position(policy: &Policy, rule_id: &str) -> Result<usize, FirewallError> {
+    policy
+        .rules
+        .iter()
+        .position(|r| !r.session && r.rule.id == rule_id)
+        .ok_or_else(|| FirewallError::RuleNotFound(rule_id.to_owned()))
+}
+
+impl FirewallEngine for AegisFirewall {
+    fn is_enabled(&self) -> bool {
+        self.lock().policy.enabled
+    }
+
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.update(&mut self.lock(), |policy| {
+            policy.enabled = enabled;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn list_rules(&self) -> Vec<FirewallRule> {
+        let state = self.lock();
+        let saved = state.policy.rules.iter().filter(|r| !r.session);
+        let mut rules: Vec<_> = saved.map(|r| r.rule.clone()).collect();
+        rules.sort_by_key(|r| (std::cmp::Reverse(r.priority), r.created_at_ms));
+        rules
+    }
+
+    fn add_rule(&self, req: CreateFirewallRuleRequest) -> anyhow::Result<FirewallRule> {
+        let rule = new_rule(req);
+        let stored = StoredRule::new(rule.clone(), false)?;
+        self.update(&mut self.lock(), |policy| {
+            policy.rules.push(stored);
+            Ok(())
+        })?;
+        Ok(rule)
+    }
+
+    fn toggle_rule(&self, rule_id: &str, enabled: bool) -> anyhow::Result<FirewallRule> {
+        Ok(self.update(&mut self.lock(), |policy| {
+            let index = position(policy, rule_id)?;
+            policy.rules[index].rule.enabled = enabled;
+            Ok(policy.rules[index].rule.clone())
+        })?)
+    }
+
+    fn delete_rule(&self, rule_id: &str) -> anyhow::Result<()> {
+        self.update(&mut self.lock(), |policy| {
+            let index = position(policy, rule_id)?;
+            policy.rules.remove(index);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn pending_prompts(&self) -> Vec<AskToConnectPrompt> {
+        self.lock().queue.pending().to_vec()
+    }
+
+    fn resolve_prompt(
+        &self,
+        decision: AskToConnectDecision,
+    ) -> anyhow::Result<Option<FirewallRule>> {
+        let mut state = self.lock();
+        let prompt = state.queue.get(&decision.prompt_id)?.clone();
+        let target = decision_target(&prompt, &decision.scope)?;
+        let verb = match decision.action {
+            RuleAction::Allow => "Allow",
+            RuleAction::Block => "Block",
+            RuleAction::Ask => {
+                state.queue.retain(|p| p.prompt_id != decision.prompt_id);
+                return Ok(None);
+            }
+        };
+
+        // Match the priority of the ask rule behind the prompt, or the answer would never win.
+        let asked_by = evaluate(&state.policy.rules, &(&prompt).into(), &state.dns, now_ms());
+        let priority = asked_by.map_or(DEFAULT_PRIORITY, |i| {
+            state.policy.rules[i].rule.priority.max(DEFAULT_PRIORITY)
+        });
+        let endpoint = target.domain.as_ref().or(target.remote_ip.as_ref());
+        let rule = new_rule(CreateFirewallRuleRequest {
+            name: match endpoint {
+                Some(host) => format!("{verb} {} · {host}", prompt.process.name),
+                None => format!("{verb} {}", prompt.process.name),
+            },
+            action: decision.action,
+            target,
+            priority: Some(priority),
+            notes: None,
+            expires_at_ms: None,
+        });
+        let stored = StoredRule::new(rule.clone(), !decision.remember)?;
+        // The address behind the prompt must be covered even if no DNS answer was observed.
+        if let (Some(domain), Ok(ip)) = (stored.domain(), prompt.remote_ip.parse()) {
+            let State { policy, dns, .. } = &mut *state;
+            dns.record(domain, &[ip], |name| {
+                policy.rules.iter().any(|r| r.domain() == Some(name))
+            });
+        }
+        self.update(&mut state, |policy| {
+            policy.rules.push(stored);
+            Ok(())
+        })?;
+        state.queue.retain(|p| p.prompt_id != decision.prompt_id);
+        Ok(decision.remember.then_some(rule))
+    }
+}
