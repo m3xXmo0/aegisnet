@@ -31,6 +31,8 @@ import { ConnectionsPage } from './ConnectionsPage';
 import './styles/dashboard.css';
 import { CreateRuleModal } from './components/CreateRuleModal';
 import { AskToConnectModal } from './components/AskToConnectModal';
+import { BlockConfirmation } from './components/BlockConfirmation';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import './styles/security.css';
 
 const icons = [LayoutDashboard, Blocks, Network, Earth, ShieldCheck, TriangleAlert, Settings];
@@ -241,6 +243,7 @@ function Shell({ d }: { d: Dashboard }) {
         {d.asking && d.queue.length > 0 && (
           <AskToConnectModal key={d.queue[0].promptId} d={d} prompt={d.queue[0]} />
         )}
+        {d.confirmation && <BlockConfirmation {...d.confirmation} />}
       </div>
       {d.toast && (
         <div className="toast" role="status">
@@ -250,7 +253,7 @@ function Shell({ d }: { d: Dashboard }) {
     </div>
   );
 }
-export function App() {
+function DashboardView() {
   const d = useDashboard();
   if (!d.data)
     return (
@@ -268,4 +271,12 @@ export function App() {
       </div>
     );
   return <Shell d={{ ...d, data: d.data }} />;
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <DashboardView />
+    </ErrorBoundary>
+  );
 }

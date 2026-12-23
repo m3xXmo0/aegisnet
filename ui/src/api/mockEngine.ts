@@ -13,19 +13,12 @@ import type {
   ThroughputSample,
   TimeRange,
 } from '../types/ipc';
-import { matches, total } from '../utils/format';
+import { total } from '../utils/format';
+import { durations, matchesConnection, newestFirst } from './connections';
 import { routes } from './fixtures';
 import { applies, target } from './rules';
 
 const day = 86400000;
-export const durations = {
-  '15m': 900000,
-  '1h': 3600000,
-  '24h': day,
-  '7d': 7 * day,
-  '30d': 30 * day,
-  all: Infinity,
-};
 const defaults: AegisSettings = {
   firewallEnabled: true,
   askToConnectEnabled: false,
@@ -213,7 +206,10 @@ export class MockEngine {
       downloadBps,
       uploadBps,
       activeConnections: active.length,
-      blockedCount: this.getConnections({ range: '15m', action: 'block' }).length,
+      blockedCount: this.rows.reduce(
+        (count, r) => count + Number(r.action === 'block' && r.lastSeenMs >= now - durations['15m']),
+        0,
+      ),
     };
     this.samples = [...this.samples.slice(-899), sample];
     this.ticks.emit(sample);
@@ -247,27 +243,8 @@ export class MockEngine {
       Date.now() - Math.min(durations[q.range ?? 'all'], this.settings.historyRetentionDays * day);
     const offset = q.offset ?? 0;
     return this.rows
-      .filter(
-        (r) =>
-          r.lastSeenMs >= cutoff &&
-          (!q.exePath || q.exePath === r.process.exePath) &&
-          (!q.action || q.action === r.action) &&
-          (!q.countryCode || q.countryCode === r.geo?.countryCode) &&
-          (!q.activeOnly || r.isActive) &&
-          (!q.search ||
-            matches(
-              q.search,
-              r.process.name,
-              r.process.exePath,
-              r.domain,
-              r.remoteIp,
-              r.remotePort,
-              r.geo?.city,
-              r.geo?.countryName,
-              r.protocol,
-            )),
-      )
-      .sort((a, b) => b.lastSeenMs - a.lastSeenMs || b.firstSeenMs - a.firstSeenMs)
+      .filter((r) => matchesConnection(r, q, cutoff))
+      .sort(newestFirst)
       .slice(offset, q.limit === undefined ? undefined : offset + q.limit)
       .map((r) => ({ ...r }));
   }

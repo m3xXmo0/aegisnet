@@ -11,52 +11,27 @@ const left = 76,
   bottom = 29;
 const peak = (series: ThroughputSample[]) =>
   series.reduce((max, s) => Math.max(max, s.downloadBps, s.uploadBps), 1);
-export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const [cursor, hover] = useState<number>();
-  const [size, resize] = useState({ width: 0, height: 0 });
-  const previous = useRef<ThroughputSample[]>([]);
-  const width = size.width - left - right,
-    height = size.height - top - bottom;
-  const count = Math.max(1, Math.min(series.length - 1, Math.floor(width / 5)));
-  const bucket =
-    cursor === undefined || width <= 0
-      ? 0
-      : Math.round(Math.max(0, Math.min(1, (cursor - left) / width)) * count);
-  const point = series[Math.round((bucket * (series.length - 1)) / count)];
-  const crossX = left + (width * bucket) / count;
-  useEffect(() => {
-    const observer = new ResizeObserver(([entry]) =>
-      resize({ width: entry.contentRect.width, height: entry.contentRect.height }),
-    );
-    observer.observe(ref.current!);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    const canvas = ref.current!,
-      ctx = canvas.getContext('2d');
-    if (!ctx || width <= 0 || height <= 0) return;
-    const ratio = window.devicePixelRatio;
-    canvas.width = size.width * ratio;
-    canvas.height = size.height * ratio;
-    ctx.scale(ratio, ratio);
-    if (!series.length) return;
-    const maximum = peak(series);
-    const unit = 10 ** Math.floor(Math.log10(maximum / 4));
-    const step = Math.ceil(maximum / 4 / unit) * unit;
-    const first = series[0],
-      last = series[series.length - 1];
-    const old = previous.current;
-    previous.current = series;
-    const animate =
-      old.length === series.length &&
-      last.timestampMs - old.at(-1)!.timestampMs <= 2000 &&
-      !matchMedia('(prefers-reduced-motion: reduce)').matches;
-    // Cache the axes once per tick. Only redraw the two paths during interpolation.
-    const grid = document.createElement('canvas');
-    grid.width = canvas.width;
-    grid.height = canvas.height;
-    const g = grid.getContext('2d')!;
+const dayLabel = new Intl.DateTimeFormat('en-GB', { month: 'short', day: 'numeric' });
+
+type Grid = { key: string; ctx: CanvasRenderingContext2D; labels: string[] };
+
+function gridLayer(
+  cached: Grid | undefined,
+  width: number,
+  height: number,
+  ratio: number,
+  step: number,
+  start: number,
+  span: number,
+) {
+  // Ignore sub-second clock jitter in the live window.
+  const key = [width, height, ratio, step, Math.round(span / 1000)].join('/');
+  if (cached?.key !== key) {
+    const canvas = document.createElement('canvas');
+    canvas.width = (width + left + right) * ratio;
+    canvas.height = (height + top + bottom) * ratio;
+    const g = canvas.getContext('2d');
+    if (!g) return;
     g.scale(ratio, ratio);
     g.font = '11px "Geist Variable",sans-serif';
     g.fillStyle = '#929bad';
@@ -70,24 +45,95 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
       g.lineTo(left + width, y);
       g.stroke();
     }
-    const labels = Math.max(2, Math.min(10, Math.floor(width / 88)));
-    for (let i = 0; i <= labels; i++) {
-      const ms = first.timestampMs + ((last.timestampMs - first.timestampMs) * i) / labels;
-      const label =
-        last.timestampMs - first.timestampMs > 86400000
-          ? new Date(ms).toLocaleDateString('en-GB', { month: 'short', day: 'numeric' })
-          : time(ms).slice(0, 5);
-      g.textAlign = i === labels ? 'right' : i === 0 ? 'left' : 'center';
-      g.fillText(label, left + (width * i) / labels, size.height - 3);
+    cached = { key, ctx: g, labels: [] };
+  }
+  // A sliding window can cross a minute or day boundary without changing scale.
+  const g = cached.ctx;
+  const count = Math.max(2, Math.min(10, Math.floor(width / 88)));
+  const labels = Array.from({ length: count + 1 }, (_, i) => {
+    const ms = start + (span * i) / count;
+    return span > 86400000 ? dayLabel.format(ms) : time(ms).slice(0, 5);
+  });
+  if (labels.some((label, i) => label !== cached.labels[i])) {
+    g.clearRect(0, top + height + 10, left + width + right, bottom - 10);
+    labels.forEach((label, i) => {
+      g.textAlign = i === count ? 'right' : i === 0 ? 'left' : 'center';
+      g.fillText(label, left + (width * i) / count, top + height + bottom - 3);
+    });
+    cached.labels = labels;
+  }
+  return cached;
+}
+
+export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const grid = useRef<Grid>(undefined);
+  const [cursor, hover] = useState<number>();
+  const [size, resize] = useState({ width: 0, height: 0 });
+  const previous = useRef<ThroughputSample[]>([]);
+  const width = size.width - left - right,
+    height = size.height - top - bottom;
+  const count = Math.max(1, Math.min(series.length - 1, Math.floor(width / 5)));
+  const bucket =
+    cursor === undefined || width <= 0
+      ? 0
+      : Math.round(Math.max(0, Math.min(1, (cursor - left) / width)) * count);
+  const point = series[Math.round((bucket * (series.length - 1)) / count)];
+  const crossX = left + (width * bucket) / count;
+  useEffect(() => {
+    if (!ref.current) return;
+    const observer = new ResizeObserver(([entry]) =>
+      resize({ width: entry.contentRect.width, height: entry.contentRect.height }),
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx || width <= 0 || height <= 0) return;
+    const ratio = window.devicePixelRatio;
+    const pixelWidth = Math.floor(size.width * ratio);
+    const pixelHeight = Math.floor(size.height * ratio);
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (!series.length) {
+      previous.current = [];
+      ctx.clearRect(0, 0, size.width, size.height);
+      return;
     }
+    const maximum = peak(series);
+    const unit = 10 ** Math.floor(Math.log10(maximum / 4));
+    const step = Math.ceil(maximum / 4 / unit) * unit;
+    const first = series[0],
+      last = series[series.length - 1];
+    const old = previous.current;
+    previous.current = series;
+    const animate =
+      old.length === series.length &&
+      last.timestampMs - old[old.length - 1].timestampMs <= 2000 &&
+      !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    grid.current = gridLayer(
+      grid.current,
+      width,
+      height,
+      ratio,
+      step,
+      first.timestampMs,
+      last.timestampMs - first.timestampMs,
+    );
+    if (!grid.current) return;
+    const layer = grid.current.ctx.canvas;
     const start = performance.now();
     let frame = 0;
-    function render(now: number) {
+    const render = (now: number) => {
       const progress = animate ? Math.min(1, Math.max(0, (now - start) / 300)) : 1;
       const mix = 1 - (1 - progress) ** 3;
-      const c = ctx!;
+      const c = ctx;
       c.clearRect(0, 0, size.width, size.height);
-      c.drawImage(grid, 0, 0, size.width, size.height);
+      c.drawImage(layer, 0, 0, size.width, size.height);
       for (const [key, color] of traces) {
         const path = new Path2D();
         let lastY = 0;
@@ -121,7 +167,7 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
         c.shadowBlur = 0;
       }
       if (progress < 1) frame = requestAnimationFrame(render);
-    }
+    };
     render(start);
     return () => cancelAnimationFrame(frame);
   }, [series, size, width, height, count]);
