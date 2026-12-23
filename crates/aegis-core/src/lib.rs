@@ -24,6 +24,8 @@ pub mod process;
 pub use elevation::is_process_elevated;
 pub use engine::WindowsTelemetryEngine;
 
+use flow_table::IntervalSample;
+
 /// Trait representing the live Windows telemetry engine (ETW + IP Helper + DNS + GeoIP + Anomalies).
 #[async_trait::async_trait]
 pub trait TelemetryEngine: Send + Sync {
@@ -34,6 +36,11 @@ pub trait TelemetryEngine: Send + Sync {
     /// callers see final byte counts.
     fn active_connections(&self) -> Vec<ConnectionRecord>;
     fn latest_sample(&self) -> Option<ThroughputSample>;
+    /// Every sample since the previous call, oldest first, so that a late caller misses nothing.
+    /// Those of the last hour are kept. Engines without a queue have none.
+    fn drain_samples(&self) -> Vec<IntervalSample> {
+        Vec::new()
+    }
     fn resolve_geo(&self, ip: &str) -> Option<GeoInfo>;
     fn resolve_process(&self, pid: u32) -> Option<ProcessInfo>;
     fn update_settings(&self, settings: AegisSettings);
