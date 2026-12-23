@@ -22,6 +22,8 @@ import { useDashboard, pages, type Dashboard } from './dashboard';
 import { Switch } from './components/Common';
 import { absolute, formatSpeed } from './utils/format';
 import { OverviewPage } from './OverviewPage';
+import { AppsPage } from './AppsPage';
+import { ConnectionsPage } from './ConnectionsPage';
 import './styles/dashboard.css';
 
 const icons = [LayoutDashboard, Blocks, Network, Earth, ShieldCheck, TriangleAlert, Settings];
@@ -221,6 +223,8 @@ function Shell({ d }: { d: Dashboard }) {
             )}
           </div>
           {d.page === 'Overview' && <OverviewPage d={d} />}
+          {d.page === 'Applications' && <AppsPage d={d} />}
+          {d.page === 'Connections' && <ConnectionsPage d={d} />}
         </main>
       </div>
       {d.toast && (
