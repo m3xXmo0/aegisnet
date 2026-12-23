@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { Dialog } from './Dialog';
 import type { Dashboard } from '../dashboard';
 import type { Protocol, RuleAction } from '../types/ipc';
-import { target, validAddress } from '../api/rules';
+import { criticalProcess, target, validAddress, validDomain } from '../api/rules';
+import { hasControls, integerInRange, validExecutable } from '../utils/validation';
 import { aegisApi as api } from '../api/client';
 const types = ['Application', 'Domain', 'IP / CIDR', 'Port'];
 export function CreateRuleModal({ d, path }: { d: Dashboard; path: string }) {
@@ -12,21 +13,29 @@ export function CreateRuleModal({ d, path }: { d: Dashboard; path: string }) {
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
-    const read = (key: string) => String(form.get(key) ?? '').trim();
-    const value = read('value');
-    if (!read('name')) return setError('Enter a rule name.');
-    const t = target({ exePath: path || null, protocol: (read('protocol') || null) as Protocol | null });
+    const read = (key: string) => String(form.get(key) ?? '');
+    if (hasControls(path) || [...form.values()].some((field) => hasControls(String(field))))
+      return setError('Remove control characters from the rule.');
+    const value = read('value').trim();
+    const name = read('name').trim();
+    const priority = read('priority');
+    const action = read('action');
+    const protocol = read('protocol');
+    if (!name || name.length > 100) return setError('Enter a rule name of up to 100 characters.');
+    if (!integerInRange(priority, 0, 65535))
+      return setError('Priority must be an integer from 0 to 65535.');
+    if (
+      !['block', 'allow', 'ask'].includes(action) ||
+      !['', 'tcp', 'udp', 'icmp'].includes(protocol) ||
+      (kind === 'Port' && protocol === 'icmp')
+    )
+      return setError('Select a valid action and protocol.');
+    const t = target({ exePath: path || null, protocol: (protocol || null) as Protocol | null });
     if (kind === 'Application') {
-      if (!/^(?:[a-z]:\\|\\\\)[^*?"<>|]+\.exe$/i.test(value))
-        return setError('Use a full Windows path ending in .exe.');
+      if (!validExecutable(value)) return setError('Use a full Windows path ending in .exe.');
       t.exePath = value;
     } else if (kind === 'Domain') {
-      if (
-        value.length > 253 ||
-        !value.includes('.') ||
-        validAddress(value) ||
-        value.split('.').some((s) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(s))
-      )
+      if (!validDomain(value))
         return setError('Enter a domain such as api.github.com without a protocol or path.');
       t.domain = value.toLowerCase();
     } else if (kind === 'IP / CIDR') {
@@ -34,27 +43,28 @@ export function CreateRuleModal({ d, path }: { d: Dashboard; path: string }) {
       if (value.includes('/')) t.remoteCidr = value;
       else t.remoteIp = value;
     } else {
-      if (!/^\d+$/.test(value) || +value < 1 || +value > 65535)
-        return setError('Port must be an integer from 1 to 65535.');
+      if (!integerInRange(value, 1, 65535)) return setError('Port must be an integer from 1 to 65535.');
       t.remotePort = Number(value);
     }
+    setError('');
     if (
       await d.perform(
         () =>
           api.createFirewallRule({
-            name: read('name'),
+            name,
             target: t,
-            action: read('action') as RuleAction,
-            priority: Number(read('priority')),
+            action: action as RuleAction,
+            priority: Number(priority),
           }),
         'Rule created',
+        action === 'block' ? criticalProcess(t.exePath) : undefined,
       )
     )
       close();
   }
   return (
     <Dialog title="New outbound rule" close={close} toast={d.toast}>
-      <form onSubmit={save} className="form">
+      <form onSubmit={save} className="form" noValidate>
         <label>
           Rule name
           <input required name="name" maxLength={100} placeholder="e.g. Block diagnostics" />

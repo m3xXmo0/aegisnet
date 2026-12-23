@@ -1,4 +1,6 @@
+import { useMemo, useState } from 'react';
 import { Ban, Check, Box, Cloud, Settings, TriangleAlert, Bot, Gamepad2 } from 'lucide-react';
+import { pngSource } from '../utils/icon';
 import type { AppTrafficSummary } from '../types/ipc';
 import type { Dashboard } from '../dashboard';
 export function Switch({
@@ -26,18 +28,10 @@ export function Switch({
   );
 }
 export function AppIcon({ app }: { app: Pick<AppTrafficSummary, 'iconBase64' | 'name'> }) {
-  if (app.iconBase64)
-    return (
-      <img
-        className="appIcon"
-        alt=""
-        src={
-          app.iconBase64.startsWith('data:image/')
-            ? app.iconBase64
-            : 'data:image/png;base64,' + app.iconBase64
-        }
-      />
-    );
+  const src = useMemo(() => pngSource(app.iconBase64), [app.iconBase64]);
+  const [failed, setFailed] = useState<string>();
+  if (src && src !== failed)
+    return <img className="appIcon" alt="" src={src} onError={() => setFailed(src)} />;
   const name = app.name.toLowerCase().split('.')[0];
   const icons: Record<string, React.ReactNode> = {
     chrome: <i className="chrome" />,
@@ -80,7 +74,7 @@ export function AppIcon({ app }: { app: Pick<AppTrafficSummary, 'iconBase64' | '
   };
   return (
     <span className="appIcon" aria-hidden>
-      {icons[name] ?? <Box />}
+      {Object.hasOwn(icons, name) ? icons[name] : <Box />}
     </span>
   );
 }

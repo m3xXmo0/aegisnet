@@ -4,6 +4,7 @@ import type { Dashboard } from './dashboard';
 import type { AegisSettings } from './types/ipc';
 import { aegisApi as api } from './api/client';
 import { Switch } from './components/Common';
+import { hasControls, integerInRange } from './utils/validation';
 
 export const mcpConfig = JSON.stringify(
   { mcpServers: { aegisnet: { command: 'aegis-mcp.exe', args: [] } } },
@@ -13,6 +14,7 @@ export const mcpConfig = JSON.stringify(
 export function SettingsPage({ d }: { d: Dashboard }) {
   const { settings: s, overview: o } = d.data;
   const [edits, set] = useState<Partial<AegisSettings>>({});
+  const [error, setError] = useState('');
   const draft = { ...s, ...edits };
   function edit(patch: Partial<AegisSettings>) {
     set((old) => ({ ...old, ...patch }));
@@ -21,15 +23,34 @@ export function SettingsPage({ d }: { d: Dashboard }) {
     <div className="settingsLayout">
       <form
         className="panel form"
+        noValidate
         onSubmit={async (e) => {
           e.preventDefault();
           const values = new FormData(e.currentTarget);
+          const days = String(values.get('days') ?? '');
+          const threshold = String(values.get('threshold') ?? '');
+          const path = String(values.get('geoip') ?? '');
+          const geoipDbPath = path.trim() || null;
+          if (!integerInRange(days, 1, 3650))
+            return setError('Retention must be a whole number from 1 to 3650 days.');
+          if (!integerInRange(threshold, 1, 100000))
+            return setError('Upload spike must be a whole number from 1 to 100000 MB/min.');
+          if (
+            hasControls(path) ||
+            (geoipDbPath &&
+              (!/[^\\/]\.mmdb$/i.test(geoipDbPath) ||
+                geoipDbPath.split(/[\\/]/).some((part) => part.trim() === '..')))
+          )
+            return setError(
+              'Choose a .mmdb file without parent directories (..) or control characters.',
+            );
+          setError('');
           if (
             await d.update({
               ...edits,
-              historyRetentionDays: Number(values.get('days')),
-              uploadSpikeThresholdMbPerMin: Number(values.get('threshold')),
-              geoipDbPath: String(values.get('geoip')).trim() || null,
+              historyRetentionDays: Number(days),
+              uploadSpikeThresholdMbPerMin: Number(threshold),
+              geoipDbPath,
             })
           )
             set({});
@@ -60,7 +81,7 @@ export function SettingsPage({ d }: { d: Dashboard }) {
               type="number"
               defaultValue={s.historyRetentionDays}
               min="1"
-              max="4294967295"
+              max="3650"
               required
             />
           </label>
@@ -71,7 +92,7 @@ export function SettingsPage({ d }: { d: Dashboard }) {
               type="number"
               defaultValue={s.uploadSpikeThresholdMbPerMin}
               min="1"
-              max="4294967295"
+              max="100000"
               required
             />
           </label>
@@ -82,7 +103,6 @@ export function SettingsPage({ d }: { d: Dashboard }) {
             name="geoip"
             defaultValue={s.geoipDbPath ?? ''}
             placeholder="Path to a local .mmdb file"
-            pattern=".+[.][mM][mM][dD][bB]"
             title="Choose a file ending in .mmdb"
           />
         </label>
@@ -100,6 +120,11 @@ export function SettingsPage({ d }: { d: Dashboard }) {
             <Switch label={label} on={draft[field]} change={(value) => edit({ [field]: value })} />
           </div>
         ))}
+        {error && (
+          <p role="alert" className="danger">
+            {error}
+          </p>
+        )}
         <div className="submit">
           <button className="button primary">Save changes</button>
         </div>

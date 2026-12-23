@@ -5,10 +5,11 @@ import { Switch } from './components/Common';
 import { Dialog } from './components/Dialog';
 import { aegisApi as api } from './api/client';
 import { matches, absolute } from './utils/format';
-import type { FirewallRule } from './types/ipc';
+import { criticalProcess } from './api/rules';
 export function FirewallPage({ d }: { d: Dashboard }) {
   const { settings: s, overview: o } = d.data;
-  const [deleting, remove] = useState<FirewallRule>();
+  const [deletingId, remove] = useState<string>();
+  const deleting = d.data.rules.find((rule) => rule.id === deletingId);
   const rules = d.data.rules.filter((r) =>
     matches(d.search, r.name, r.action, r.notes, ...Object.values(r.target)),
   );
@@ -89,6 +90,7 @@ export function FirewallPage({ d }: { d: Dashboard }) {
                         d.perform(
                           () => api.toggleFirewallRule(r.id, on),
                           on ? 'Rule enabled' : 'Rule disabled',
+                          on && r.action === 'block' ? criticalProcess(t.exePath) : undefined,
                         )
                       }
                     />
@@ -111,7 +113,7 @@ export function FirewallPage({ d }: { d: Dashboard }) {
                     <button
                       className="icon blockAction"
                       title={'Delete ' + r.name}
-                      onClick={() => remove(r)}
+                      onClick={() => remove(r.id)}
                     >
                       <Trash2 />
                     </button>
@@ -124,8 +126,18 @@ export function FirewallPage({ d }: { d: Dashboard }) {
         {!rules.length && <div className="empty">No matching rules. Clear search or create a rule.</div>}
       </div>
       {deleting && (
-        <Dialog title="Delete rule?" close={() => remove(undefined)} toast={d.toast}>
-          <p>This removes “{deleting.name}” from the firewall.</p>
+        <Dialog
+          title={deleting.enabled ? 'Delete enabled rule?' : 'Delete rule?'}
+          close={() => remove(undefined)}
+          toast={d.toast}
+        >
+          <p>This permanently removes “{deleting.name}” from the firewall.</p>
+          {deleting.enabled && (
+            <p className="warn" role="alert">
+              This {deleting.action} rule is enabled. Deleting it can immediately change which
+              connections are allowed.
+            </p>
+          )}
           <div className="submit">
             <button className="button" onClick={() => remove(undefined)}>
               Cancel

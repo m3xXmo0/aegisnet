@@ -1,3 +1,19 @@
+.recovery {
+  display: grid;
+  gap: 14px;
+  width: min(460px, 94vw);
+  margin: 12vh auto 0;
+  overflow-wrap: anywhere;
+}
+.recovery summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+.recovery pre {
+  white-space: pre-wrap;
+  max-height: 36vh;
+  overflow: auto;
+}
 .shell {
   height: 100%;
   display: flex;

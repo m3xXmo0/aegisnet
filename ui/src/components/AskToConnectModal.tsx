@@ -3,6 +3,7 @@ import { ShieldCheck, ShieldBan } from 'lucide-react';
 import type { Dashboard } from '../dashboard';
 import type { AskToConnectPrompt, AskToConnectDecision } from '../types/ipc';
 import { aegisApi as api } from '../api/client';
+import { criticalProcess } from '../api/rules';
 import { endpoint, flag } from '../utils/format';
 import { AppIcon } from './Common';
 import { Dialog } from './Dialog';
@@ -14,6 +15,7 @@ export function AskToConnectModal({ d, prompt: p }: { d: Dashboard; prompt: AskT
       await d.perform(
         () => api.respondAskToConnect({ promptId: p.promptId, action, remember, scope }),
         action === 'allow' ? 'Connection allowed' : 'Connection blocked',
+        action === 'block' ? criticalProcess(p.process.exePath, p.process.name) : undefined,
       )
     ) {
       d.setQueue((queue) => queue.filter((item) => item.promptId !== p.promptId));
