@@ -228,7 +228,7 @@ fn prompt_is_announced_once_and_again_for_a_new_page() {
         state.tick().prompts.is_empty(),
         "the page may not listen yet"
     );
-    assert_eq!(state.tick().prompts, [prompt.clone()]);
+    assert_eq!(state.tick().prompts, std::slice::from_ref(&prompt));
     assert!(state.tick().prompts.is_empty());
 
     let decision = AskToConnectDecision {
