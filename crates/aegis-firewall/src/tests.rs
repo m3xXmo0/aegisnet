@@ -4,7 +4,8 @@ use crate::engine::{FilterBackend, OpenBackend};
 use crate::rules::FilterSpec;
 use crate::*;
 use aegis_types::{
-    ConnectionRecord, Direction, FirewallRuleTarget, ProcessInfo, Protocol, RuleAction,
+    AegisSettings, ConnectionRecord, Direction, FirewallRuleTarget, ProcessInfo, Protocol,
+    RuleAction,
 };
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -19,6 +20,7 @@ const ACCESS_DENIED: u32 = 5;
 struct Fake {
     filters: Vec<FilterSpec>,
     missing_exe: Option<String>,
+    blocked: Vec<BlockedConnection>,
     sync_errors: Vec<u32>,
     open_errors: Vec<u32>,
     opened: usize,
@@ -51,6 +53,10 @@ impl FilterBackend for FakeBackend {
         fake.filters = active;
         Ok(skipped.into_iter().map(|s| s.rule_id).collect())
     }
+
+    fn drain_blocked(&mut self) -> Vec<BlockedConnection> {
+        std::mem::take(&mut self.0.lock().unwrap().blocked)
+    }
 }
 
 impl Drop for FakeBackend {
@@ -64,6 +70,7 @@ fn config(rules: Vec<FirewallRule>) -> FirewallConfig {
         is_elevated: true,
         enabled: true,
         ask_to_connect_enabled: true,
+        default_outbound_action: RuleAction::Allow,
         rules,
     }
 }
@@ -392,6 +399,95 @@ fn non_elevated_mode_manages_and_evaluates_without_touching_wfp() {
     assert_eq!(fake.lock().unwrap().opened, 0);
 }
 
+// --- Default outbound policy ---
+
+fn settings(ask: bool, default: RuleAction) -> AegisSettings {
+    AegisSettings {
+        ask_to_connect_enabled: ask,
+        default_outbound_action: default,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn default_block_stops_what_no_rule_allows() {
+    let (firewall, fake) = start();
+    let block = settings(false, RuleAction::Block);
+    firewall.apply_settings(&block).unwrap();
+    assert_eq!(filters(&fake), crate::rules::default_block().len());
+
+    let conn = connection("1.1.1.1", None);
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!((verdict.action, verdict.rule_id), (RuleAction::Block, None));
+    assert!(firewall.pending_prompts().is_empty());
+    let mut inbound = conn.clone();
+    inbound.direction = Direction::Inbound;
+    assert_eq!(firewall.verdict(&inbound).action, RuleAction::Allow);
+    let mut own = conn.clone();
+    own.remote_ip = own.local_ip.clone();
+    assert_eq!(firewall.verdict(&own).action, RuleAction::Allow);
+
+    let mut allow = request(RuleAction::Allow, app());
+    allow.priority = Some(0);
+    firewall.add_rule(allow).unwrap();
+    assert_eq!(firewall.verdict(&conn).action, RuleAction::Allow);
+
+    let off = settings(false, RuleAction::Allow);
+    firewall.apply_settings(&off).unwrap();
+    assert_eq!(filters(&fake), 2, "only the rule is left");
+}
+
+#[test]
+fn default_block_with_ask_to_connect_blocks_until_answered() {
+    let (firewall, _) = start();
+    let block = settings(true, RuleAction::Block);
+    firewall.apply_settings(&block).unwrap();
+    let conn = connection("1.1.1.1", None);
+    assert_eq!(firewall.observe_connection(&conn).action, RuleAction::Block);
+    let id = firewall.pending_prompts()[0].prompt_id.clone();
+    firewall
+        .resolve_prompt(answer(&id, RuleAction::Allow, "app", false))
+        .unwrap();
+    assert_eq!(firewall.verdict(&conn).action, RuleAction::Allow);
+}
+
+#[test]
+fn default_ask_prompts_without_ask_to_connect() {
+    let (firewall, _) = start();
+    let ask = settings(false, RuleAction::Ask);
+    firewall.apply_settings(&ask).unwrap();
+    prompt(&firewall, &connection("1.1.1.1", None));
+    let allow = settings(false, RuleAction::Allow);
+    firewall.apply_settings(&allow).unwrap();
+    assert!(firewall.pending_prompts().is_empty(), "nothing to ask");
+}
+
+#[test]
+fn rejected_settings_are_rolled_back() {
+    let (firewall, fake) = start();
+    fake.lock().unwrap().sync_errors = vec![ACCESS_DENIED];
+    let block = settings(false, RuleAction::Block);
+    let result = firewall.apply_settings(&block);
+    assert_eq!(result, Err(wfp_error(ACCESS_DENIED)));
+    let verdict = firewall.verdict(&connection("1.1.1.1", None));
+    assert_eq!(verdict.action, RuleAction::Ask, "the old settings apply");
+}
+
+#[test]
+fn blocked_connections_are_handed_over_once() {
+    let (firewall, fake) = start();
+    let blocked = BlockedConnection {
+        exe_path: "System".into(),
+        protocol: Protocol::Tcp,
+        direction: Direction::Outbound,
+        local: "10.0.0.2:50000".parse().unwrap(),
+        remote: "203.0.113.7:443".parse().unwrap(),
+    };
+    fake.lock().unwrap().blocked = vec![blocked.clone()];
+    assert_eq!(firewall.drain_blocked(), [blocked]);
+    assert!(firewall.drain_blocked().is_empty());
+}
+
 // --- Dynamic domain expansion ---
 
 #[test]
@@ -482,11 +578,13 @@ fn no_prompt_without_need() {
     firewall.observe_connection(&unidentified);
     assert!(firewall.pending_prompts().is_empty());
 
-    firewall.set_ask_to_connect_enabled(false);
+    let off = settings(false, RuleAction::Allow);
+    firewall.apply_settings(&off).unwrap();
     let verdict = firewall.observe_connection(&conn);
     assert_eq!(verdict.action, RuleAction::Allow);
 
-    firewall.set_ask_to_connect_enabled(true);
+    let on = settings(true, RuleAction::Allow);
+    firewall.apply_settings(&on).unwrap();
     firewall
         .add_rule(request(RuleAction::Allow, app()))
         .unwrap();
@@ -650,7 +748,8 @@ fn failed_answers_keep_the_prompt_pending() {
 #[test]
 fn answers_override_the_ask_rule_that_raised_the_prompt() {
     let (firewall, _) = start();
-    firewall.set_ask_to_connect_enabled(false);
+    let off = settings(false, RuleAction::Allow);
+    firewall.apply_settings(&off).unwrap();
     let mut ask = request(RuleAction::Ask, app());
     ask.priority = Some(u16::MAX);
     firewall.add_rule(ask).unwrap();

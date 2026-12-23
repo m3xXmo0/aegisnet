@@ -9,7 +9,8 @@ use aegis_types::{
     AskToConnectPrompt, ConnectionRecord, Direction, FirewallRule, FirewallRuleTarget, Protocol,
     RuleAction,
 };
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::LazyLock;
 
 type Result<T> = std::result::Result<T, FirewallError>;
 
@@ -114,6 +115,8 @@ pub(crate) struct Flow {
     ip: Option<IpAddr>,
     port: u16,
     domain: Option<String>,
+    /// Loopback traffic, or a bound UDP socket without a peer.
+    own_machine: bool,
 }
 
 impl Flow {
@@ -125,27 +128,39 @@ impl Flow {
         port: u16,
         domain: Option<&str>,
     ) -> Self {
+        let ip = parse_ip(ip);
         Self {
             exe: normalize_exe(exe),
             protocol,
             direction,
-            ip: parse_ip(ip),
+            ip,
             port,
             domain: domain.and_then(|d| normalize_domain(d).ok()),
+            own_machine: ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()),
         }
+    }
+
+    /// Whether the default outbound policy and Ask-to-Connect apply.
+    pub(crate) fn leaves_machine(&self) -> bool {
+        self.direction == Direction::Outbound && !self.own_machine
     }
 }
 
 impl From<&ConnectionRecord> for Flow {
     fn from(c: &ConnectionRecord) -> Self {
-        Self::new(
+        let flow = Self::new(
             &c.process.exe_path,
             c.protocol,
             c.direction,
             &c.remote_ip,
             c.remote_port,
             c.domain.as_deref(),
-        )
+        );
+        Self {
+            // Windows also loops back traffic to the machine's own network address.
+            own_machine: flow.own_machine || c.local_ip == c.remote_ip,
+            ..flow
+        }
     }
 }
 
@@ -286,7 +301,8 @@ impl StoredRule {
             (RuleAction::Allow, false) => 3,
             (RuleAction::Block, false) => 4,
         };
-        u64::from(self.rule.priority) << 3 | rank
+        // Zero and one are left to `default_block`.
+        (u64::from(self.rule.priority) + 1) << 3 | rank
     }
 
     fn matches(&self, flow: &Flow, dns: &DomainIndex) -> bool {
@@ -331,6 +347,7 @@ impl StoredRule {
                         remote,
                         remote_port: target.port,
                         protocol: target.protocol.and_then(|p| ip_protocol(p, ipv6)),
+                        except_loopback: false,
                     });
                 }
             }
@@ -362,6 +379,76 @@ pub(crate) struct FilterSpec {
     pub(crate) remote: Option<IpNet>,
     pub(crate) remote_port: Option<u16>,
     pub(crate) protocol: Option<u8>,
+    pub(crate) except_loopback: bool,
+}
+
+/// Filters behind a default outbound policy of "block". They rank below every rule.
+///
+/// Name resolution, DHCP and IPv6 neighbour discovery stay open. Without them the machine would
+/// lose its address, and no rule that allows an application could make it work.
+pub(crate) fn default_block() -> &'static [FilterSpec] {
+    static FILTERS: LazyLock<Vec<FilterSpec>> = LazyLock::new(|| {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        // Hosts the DNS and DHCP clients of Windows.
+        let svchost = normalize_exe(&format!("{root}\\System32\\svchost.exe"));
+        let permit = |ipv6| FilterSpec {
+            rule_id: "default outbound policy".to_owned(),
+            block: false,
+            weight: 1,
+            direction: Direction::Outbound,
+            ipv6,
+            exe_path: None,
+            remote: None,
+            remote_port: None,
+            protocol: None,
+            except_loopback: false,
+        };
+        let mut filters = Vec::new();
+        for ipv6 in [false, true] {
+            filters.push(FilterSpec {
+                block: true,
+                weight: 0,
+                except_loopback: true,
+                ..permit(ipv6)
+            });
+            let dhcp = if ipv6 { 547 } else { 67 };
+            let services = [
+                (Protocol::Udp, 53),
+                (Protocol::Tcp, 53),
+                (Protocol::Udp, dhcp),
+            ];
+            filters.extend(services.map(|(protocol, port)| FilterSpec {
+                exe_path: Some(svchost.clone()),
+                remote_port: Some(port),
+                protocol: ip_protocol(protocol, ipv6),
+                ..permit(ipv6)
+            }));
+        }
+        // Link-local and multicast addresses, where neighbours and routers answer.
+        let nearby = [(0xfe80, 10), (0xff00, 8)];
+        filters.extend(nearby.map(|(first, prefix)| FilterSpec {
+            remote: IpNet::new(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 0).into(), prefix),
+            protocol: ip_protocol(Protocol::Icmp, true),
+            ..permit(true)
+        }));
+        filters
+    });
+    &FILTERS
+}
+
+/// Whether [`default_block`] lets a flow pass that leaves the machine.
+pub(crate) fn is_essential(flow: &Flow) -> bool {
+    let matches = |spec: &FilterSpec| {
+        spec.exe_path.as_ref().is_none_or(|exe| *exe == flow.exe)
+            && spec.remote_port.is_none_or(|port| port == flow.port)
+            && spec.protocol == ip_protocol(flow.protocol, spec.ipv6)
+            && flow.ip.is_some_and(|ip| {
+                ip.is_ipv6() == spec.ipv6 && spec.remote.is_none_or(|net| net.contains(ip))
+            })
+    };
+    default_block()
+        .iter()
+        .any(|spec| !spec.block && matches(spec))
 }
 
 /// Index of the live rule that decides `flow`.
@@ -663,6 +750,48 @@ mod tests {
         assert!(high.weight() > low.weight());
         let max = stored("max", RuleAction::Block, u16::MAX, app());
         assert!(max.weight() > high.weight());
+    }
+
+    #[test]
+    fn default_block_ranks_below_every_rule() {
+        let weakest = StoredRule::new(rule("r", RuleAction::Allow, 0, app()), true).unwrap();
+        for spec in default_block() {
+            assert!(spec.weight < weakest.weight());
+            assert_eq!(spec.weight, u64::from(!spec.block), "a permit must win");
+        }
+        let blocks = default_block().iter().filter(|spec| spec.block);
+        let blocks: Vec<_> = blocks.map(|s| (s.ipv6, s.except_loopback)).collect();
+        assert_eq!(blocks, [(false, true), (true, true)]);
+    }
+
+    #[test]
+    fn default_block_spares_only_what_keeps_the_network_alive() {
+        let svchost = format!(
+            "{}\\System32\\svchost.exe",
+            std::env::var("SystemRoot").unwrap()
+        );
+        let essential = |exe: &str, protocol, ip, port| {
+            is_essential(&Flow::new(
+                exe,
+                protocol,
+                Direction::Outbound,
+                ip,
+                port,
+                None,
+            ))
+        };
+        assert!(essential(&svchost, Protocol::Udp, "9.9.9.9", 53));
+        assert!(essential(&svchost, Protocol::Tcp, "2620:fe::fe", 53));
+        assert!(essential(&svchost, Protocol::Udp, "255.255.255.255", 67));
+        assert!(essential(&svchost, Protocol::Udp, "ff02::1:2", 547));
+        assert!(essential("System", Protocol::Icmp, "ff02::1:ff00:1", 135));
+        assert!(essential("System", Protocol::Icmp, "fe80::1", 135));
+
+        assert!(!essential(APP, Protocol::Udp, "9.9.9.9", 53));
+        assert!(!essential(&svchost, Protocol::Tcp, "9.9.9.9", 443));
+        assert!(!essential(&svchost, Protocol::Udp, "9.9.9.9", 547));
+        assert!(!essential("System", Protocol::Icmp, "2620:fe::fe", 128));
+        assert!(!essential("System", Protocol::Icmp, "9.9.9.9", 8));
     }
 
     #[test]
