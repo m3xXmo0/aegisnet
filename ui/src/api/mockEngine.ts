@@ -76,13 +76,13 @@ function wave(t: number) {
     0.19 * Math.sin(t / 45) ** 2 +
     0.34 * Math.cos(t / 19) ** 4 +
     0.16 * Math.sin(t / 5) ** 2 +
-    Math.random() * 0.15
+    0.15 * Math.sin(t * 3.712) ** 2
   );
 }
 export class MockEngine {
   private settings = { ...defaults };
   private rules: FirewallRule[] = [];
-  private session: FirewallRule[] = [];
+  private sessionOnly = new Set<string>();
   private alerts: AnomalyAlert[] = [];
   private pending = new Map<string, AskToConnectPrompt>();
   private rows: ConnectionRecord[] = [];
@@ -140,18 +140,18 @@ export class MockEngine {
       timestampMs,
       downloadBps: Math.round(17000000 * wave(t)),
       uploadBps: Math.round(5000000 * wave(t * 1.3)),
-      activeConnections: 40 + Math.floor(Math.random() * 30),
-      blockedCount: Math.floor(Math.random() * 12),
+      activeConnections: 40 + Math.floor(wave(t / 3) * 30),
+      blockedCount: Math.floor(wave(t / 5) * 12),
     };
   }
-  private policy(row: ConnectionRecord) {
+  private policy(row: ConnectionRecord, newAttempt = true) {
     if (!this.settings.firewallEnabled) return 'allow';
-    const rule = [...this.session, ...this.rules].find(
+    const rule = this.rules.find(
       (r) =>
         r.enabled && (r.expiresAtMs == null || r.expiresAtMs > Date.now()) && applies(r.target, row),
     );
     if (rule) {
-      rule.hitCount++;
+      if (newAttempt) rule.hitCount++;
       return rule.action;
     }
     return this.settings.askToConnectEnabled ? 'ask' : this.settings.defaultOutboundAction;
@@ -275,7 +275,7 @@ export class MockEngine {
     return group(this.getConnections({ range }), (r) => r.process.exePath)
       .map((rows) => {
         const { process, lastSeenMs } = rows[0];
-        const rule = [...this.session, ...this.rules].find(
+        const rule = this.rules.find(
           ({ target: t, enabled, expiresAtMs }) =>
             enabled &&
             (!expiresAtMs || expiresAtMs > Date.now()) &&
@@ -347,7 +347,7 @@ export class MockEngine {
     };
   }
   listFirewallRules() {
-    return this.rules.map((r) => ({ ...r }));
+    return this.rules.filter((r) => !this.sessionOnly.has(r.id)).map((r) => ({ ...r }));
   }
   createFirewallRule(request: CreateFirewallRuleRequest) {
     const rule: FirewallRule = {
@@ -367,7 +367,7 @@ export class MockEngine {
   }
   private enforce() {
     for (const r of this.rows) {
-      if (r.isActive && this.policy(r) === 'block') {
+      if (r.isActive && this.policy(r, false) === 'block') {
         r.isActive = false;
         r.uploadBps = r.downloadBps = 0;
         this.connections.emit({ ...r });
@@ -472,8 +472,7 @@ export class MockEngine {
     };
     const rule = this.createFirewallRule(request);
     if (!d.remember) {
-      this.rules = this.rules.filter((r) => r.id !== rule.id);
-      this.session.unshift(rule);
+      this.sessionOnly.add(rule.id);
     }
     this.rows = this.rows.map((r) =>
       r.action === 'ask' && applies(rule.target, r)

@@ -1,5 +1,27 @@
 import type { GeoMapNode, GeoInfo } from '../types/ipc';
 import { matches, total } from './format';
+
+// Unwrap date-line crossings, then repeat the clipped part at the opposite
+// edge. The Antarctic coastline closes along the full 360° south edge.
+export function projectRing(ring: number[][]) {
+  if (
+    !ring.some(
+      ([lon], i) =>
+        i > 0 && Math.abs(lon - ring[i - 1][0]) > 180 && Math.abs(lon - ring[i - 1][0]) < 360,
+    )
+  )
+    return [ring.map(([lon, lat]) => project(lon, lat))];
+  let shift = 0;
+  const points = ring.map(([lon, lat], i) => {
+    const delta = i ? lon - ring[i - 1][0] : 0;
+    if (delta > 180) shift -= 1000;
+    if (delta < -180) shift += 1000;
+    const [x, y] = project(lon, lat);
+    return [x + shift, y];
+  });
+  const offset = points.some(([x]) => x < 0) ? 1000 : -1000;
+  return [points, points.map(([x, y]) => [x + offset, y])];
+}
 export function project(longitude: number, latitude: number) {
   return [
     ((Math.min(180, Math.max(-180, longitude)) + 180) * 1000) / 360,

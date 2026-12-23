@@ -174,7 +174,6 @@ header {
   border-color: var(--cyan);
 }
 kbd {
-  font: 11px inherit;
   font-family: inherit;
   font-size: 11px;
   white-space: nowrap;
@@ -301,7 +300,7 @@ main {
   box-shadow: none;
 }
 .chart {
-  height: clamp(190px, calc(100vh - 640px), 370px);
+  height: clamp(185px, calc(100vh - 665px), 370px);
   position: relative;
 }
 .chart canvas {
@@ -330,7 +329,7 @@ main {
 .talker,
 .event {
   display: grid;
-  height: 36px;
+  height: clamp(32px, 3.9vh, 40px);
   grid-template-columns: minmax(110px, 1fr) 1.15fr 78px 28px;
   align-items: center;
   gap: 12px;

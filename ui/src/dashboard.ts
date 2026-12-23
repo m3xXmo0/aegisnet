@@ -13,13 +13,19 @@ export const pages = [
   'Settings',
 ] as const;
 export type Page = (typeof pages)[number];
+export const connectionBatch = 500;
 async function snapshot(range: TimeRange, page: Page, filter: ConnectionQuery) {
   const [overview, settings, apps, rows, nodes, rules, alerts] = await Promise.all([
     api.getOverview(range),
     api.getSettings(),
     page === 'Applications' ? api.getAppSummaries(range) : [],
-    ['Applications', 'Connections', 'Overview', 'World Map'].includes(page)
-      ? api.getConnections({ range, limit: page === 'Overview' ? 250 : 10000, ...filter })
+    (page === 'Applications' && filter.exePath) ||
+    ['Connections', 'Overview', 'World Map'].includes(page)
+      ? api.getConnections({
+          range,
+          limit: page === 'Overview' ? 250 : page === 'Connections' ? connectionBatch : 10000,
+          ...filter,
+        })
       : [],
     ['Connections', 'World Map'].includes(page) ? api.getGeoNodes(range) : [],
     page === 'Firewall' ? api.listFirewallRules() : [],
@@ -43,6 +49,7 @@ export function useDashboard() {
   const [revision, setRevision] = useState(0);
   const refresh = () => setRevision((n) => n + 1);
   const busy = useRef(false);
+  const receive = useRef<() => void>(() => {});
   function navigate(next: Page, query = '', filters: ConnectionQuery = {}) {
     setSearch(query);
     setFilter(filters);
@@ -75,36 +82,32 @@ export function useDashboard() {
       }
     }
     void load();
+    receive.current = () => {
+      if (!paused && !disposed) void load();
+    };
+    return () => {
+      disposed = true;
+    };
+  }, [range, page, filter, paused, revision]);
+
+  // Keep the telemetry clock running across navigation and range changes.
+  useEffect(() => {
     const subscriptions = [
-      api.onThroughputTick(() => {
-        if (!paused) void load();
-      }),
-      api.onAnomalyAlert(() => {
-        if (!paused) void load();
+      api.onThroughputTick(() => receive.current()),
+      api.onAnomalyAlert(() => receive.current()),
+      api.onAskToConnect((p) => {
+        setQueue((old) => (old.some((item) => item.promptId === p.promptId) ? old : [...old, p]));
+        setAsking(true);
       }),
     ];
     subscriptions.forEach((sub) => sub.catch((e) => setError(String(e))));
     return () => {
-      disposed = true;
       subscriptions.forEach(
         (sub) =>
           void sub.then(
             (stop) => stop(),
             () => {},
           ),
-      );
-    };
-  }, [range, page, filter, paused, revision]);
-  useEffect(() => {
-    const sub = api.onAskToConnect((p) => {
-      setQueue((old) => (old.some((item) => item.promptId === p.promptId) ? old : [...old, p]));
-      setAsking(true);
-    });
-    sub.catch((e) => setError(String(e)));
-    return () => {
-      void sub.then(
-        (stop) => stop(),
-        () => {},
       );
     };
   }, []);

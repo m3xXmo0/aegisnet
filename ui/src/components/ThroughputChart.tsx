@@ -18,11 +18,13 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
   const previous = useRef<ThroughputSample[]>([]);
   const width = size.width - left - right,
     height = size.height - top - bottom;
-  const index =
-    cursor === undefined
-      ? undefined
-      : Math.round(Math.max(0, Math.min(1, (cursor - left) / width)) * (series.length - 1));
-  const point = index === undefined ? undefined : series[index];
+  const count = Math.max(1, Math.min(series.length - 1, Math.floor(width / 5)));
+  const bucket =
+    cursor === undefined || width <= 0
+      ? 0
+      : Math.round(Math.max(0, Math.min(1, (cursor - left) / width)) * count);
+  const point = series[Math.round((bucket * (series.length - 1)) / count)];
+  const crossX = left + (width * bucket) / count;
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) =>
       resize({ width: entry.contentRect.width, height: entry.contentRect.height }),
@@ -44,7 +46,6 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
     const step = Math.ceil(maximum / 4 / unit) * unit;
     const first = series[0],
       last = series[series.length - 1];
-    const count = Math.max(1, Math.min(series.length - 1, Math.floor(width / 5)));
     const old = previous.current;
     previous.current = series;
     const animate =
@@ -123,7 +124,7 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
     }
     render(start);
     return () => cancelAnimationFrame(frame);
-  }, [series, size, width, height]);
+  }, [series, size, width, height, count]);
   return (
     <div className="chart">
       <canvas
@@ -135,10 +136,15 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
       {!series.length && <div className="empty">Waiting for throughput samples…</div>}
       {point && cursor !== undefined && (
         <>
-          <i className="cross" style={{ left: cursor }} />
+          <i className="cross" style={{ left: crossX }} />
           <div
             className="tooltip"
-            style={{ left: cursor > size.width / 2 ? cursor - 211 : cursor + 10 }}
+            style={{
+              left: Math.max(
+                0,
+                Math.min(size.width - 200, crossX > size.width / 2 ? crossX - 211 : crossX + 10),
+              ),
+            }}
           >
             <strong>{absolute(point.timestampMs)}</strong>
             <div className="down">Download {formatSpeed(point.downloadBps)}</div>

@@ -20,7 +20,8 @@ const columns = {
 };
 type Sort = keyof typeof columns;
 export function AppsPage({ d }: { d: Dashboard }) {
-  const [selected, select] = useState('');
+  const selected = d.filter.exePath;
+  const select = (exePath: string) => d.setFilter(exePath ? { exePath } : {});
   const [sort, setSort] = useState<Sort>('total');
   const [ascending, setAscending] = useState(false);
   const apps = d.data.apps

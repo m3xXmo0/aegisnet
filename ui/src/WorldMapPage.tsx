@@ -3,7 +3,7 @@ import { House, Minus, Plus, RotateCcw, X, ArrowRight, Globe2 } from 'lucide-rea
 import { feature } from 'topojson-client';
 import atlas from 'world-atlas/countries-110m.json';
 import type { Dashboard } from './dashboard';
-import { project, filterNodes, regionKey, rankCountries } from './utils/geo';
+import { project, projectRing, filterNodes, regionKey, rankCountries } from './utils/geo';
 import { flag, formatBytes, total } from './utils/format';
 import './styles/map.css';
 
@@ -20,18 +20,8 @@ const outlines = world.features.map(({ geometry }) => {
         ? geometry.coordinates.flat()
         : [];
   return rings
-    .map(
-      (ring) =>
-        'M' +
-        ring
-          .map(([lon, lat]) =>
-            project(lon, lat)
-              .map((x) => x.toFixed(2))
-              .join(','),
-          )
-          .join('L') +
-        'Z',
-    )
+    .flatMap(projectRing)
+    .map((ring) => 'M' + ring.map((point) => point.map((x) => x.toFixed(2)).join(',')).join('L') + 'Z')
     .join('');
 });
 const initial = { x: 500, y: 250, zoom: 1 };

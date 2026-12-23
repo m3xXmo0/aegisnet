@@ -53,6 +53,7 @@ export function OverviewPage({ d }: { d: Dashboard }) {
       name: r.process.name,
       info: r.domain ?? r.remoteIp,
       action: r.action,
+      direction: r.direction,
       app: r.process,
     })),
     ...alerts.map((a) => ({
@@ -61,6 +62,7 @@ export function OverviewPage({ d }: { d: Dashboard }) {
       name: a.appName,
       info: a.title,
       action: 'alert',
+      direction: null,
       app: null,
     })),
   ]
@@ -168,7 +170,7 @@ export function OverviewPage({ d }: { d: Dashboard }) {
                 <ShieldBan className="danger" />
               ) : item.action === 'alert' ? (
                 <Activity className="warn" />
-              ) : item.app?.name ? (
+              ) : item.direction === 'outbound' ? (
                 <ArrowUp />
               ) : (
                 <ArrowDown />

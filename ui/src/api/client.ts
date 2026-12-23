@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { MockEngine } from './mockEngine';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   AEGIS_EVENTS,
@@ -20,8 +21,6 @@ import {
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
-
-import { MockEngine } from './mockEngine';
 
 let mode: Promise<MockEngine | null> | undefined;
 async function detect() {

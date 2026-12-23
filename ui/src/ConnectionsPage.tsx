@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { Ban, ShieldBan, X } from 'lucide-react';
 import { AppIcon } from './components/Common';
-import type { Dashboard } from './dashboard';
+import { connectionBatch, type Dashboard } from './dashboard';
 import { absolute, endpoint, formatBytes, flag, matches, time } from './utils/format';
 
 export function ConnectionsPage({ d }: { d: Dashboard }) {
   const [protocol, setProtocol] = useState('');
   const [limit, show] = useState(100);
   const q = d.filter;
+  const fetched = q.limit ?? connectionBatch;
+  const moreAvailable = d.data.rows.length >= fetched;
   const countries = new Map(d.data.nodes.map((n) => [n.countryCode, n.countryName]));
   const rows = d.data.rows.filter(
     (r) =>
@@ -82,7 +84,9 @@ export function ConnectionsPage({ d }: { d: Dashboard }) {
             <X />
           </button>
         )}
-        <span className="muted">{rows.length} records</span>
+        <span className="muted">
+          {rows.length} {moreAvailable ? 'matching records loaded' : 'records'}
+        </span>
       </div>
       <div className="panel gridTable">
         <table>
@@ -166,6 +170,14 @@ export function ConnectionsPage({ d }: { d: Dashboard }) {
         {limit < rows.length && (
           <button className="button more" onClick={() => show((n) => n + 100)}>
             Show more
+          </button>
+        )}
+        {limit >= rows.length && moreAvailable && (
+          <button
+            className="button more"
+            onClick={() => d.setFilter({ ...q, limit: fetched + connectionBatch })}
+          >
+            Load older records
           </button>
         )}
       </div>
