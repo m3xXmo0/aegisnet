@@ -31,6 +31,22 @@
 .securityBar + .panelTitle {
   margin-top: 24px;
 }
+.skipped {
+  max-height: 30vh;
+  overflow: auto;
+}
+.skipped strong {
+  font-weight: 550;
+}
+.skipped ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.expired {
+  color: var(--muted);
+}
 .settingsLayout,
 .fields {
   display: grid;

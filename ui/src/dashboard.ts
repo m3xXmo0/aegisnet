@@ -1,9 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { aegisApi as api } from './api/client';
-import { criticalProcess, target, validAddress } from './api/rules';
+import { criticalProcess, validAddress } from './api/rules';
 import { hasControls } from './utils/validation';
-import { alertLimit, applyChanges, changes, collect, validEvent, type LiveEvent } from './telemetry';
-import type { AegisSettings, AskToConnectPrompt, ConnectionQuery, TimeRange } from './types/ipc';
+import { applyChanges, changes, collect, validEvent, type LiveEvent } from './telemetry';
+import type {
+  AegisSettings,
+  AegisSettingsPatch,
+  AskToConnectPrompt,
+  ConnectionQuery,
+  IpcError,
+  IpcErrorCode,
+  TimeRange,
+} from './types/ipc';
 
 export const pages = [
   'Overview',
@@ -16,6 +24,16 @@ export const pages = [
 ] as const;
 export type Page = (typeof pages)[number];
 export const connectionBatch = 500;
+export const alertBatch = 200;
+const latestAlerts = { unread: false, limit: alertBatch };
+const notices: Partial<Record<IpcErrorCode, string>> = {
+  PROMPT_NOT_FOUND: 'This request has already been settled.',
+  SETTINGS_CONFLICT: 'The settings were changed elsewhere, so nothing was saved. Please try again.',
+};
+const withNew = (queue: AskToConnectPrompt[], prompts: AskToConnectPrompt[]) => [
+  ...queue,
+  ...prompts.filter((p) => !queue.some((known) => known.promptId === p.promptId)),
+];
 function connectionQuery(range: TimeRange, page: Page, filter: ConnectionQuery) {
   if (
     !(page === 'Applications' && filter.exePath) &&
@@ -28,15 +46,45 @@ function connectionQuery(range: TimeRange, page: Page, filter: ConnectionQuery) 
     ...filter,
   };
 }
-async function snapshot(range: TimeRange, page: Page, query?: ConnectionQuery) {
+/** Reads page by page until there are `count` entries or no more. */
+// shortcut: every refresh reads all these pages again, keep the older ones if logs of tens of thousands of rows get slow
+async function readPages<T extends { id: string }>(
+  count: number,
+  size: number,
+  read: (limit: number, offset: number) => Promise<T[]>,
+) {
+  // By id, because new entries push others to the next page, which then brings them again.
+  const found = new Map<string, T>();
+  for (let offset = 0, before = -1; found.size > before && found.size < count; offset += size) {
+    before = found.size;
+    const page = await read(size, offset);
+    for (const entry of page) found.set(entry.id, entry);
+    if (page.length < size) break;
+  }
+  return [...found.values()].slice(0, count);
+}
+async function snapshot(
+  range: TimeRange,
+  page: Page,
+  query: ReturnType<typeof connectionQuery>,
+  alertFilter: typeof latestAlerts,
+) {
   const [overview, settings, apps, rows, nodes, rules, alerts] = await Promise.all([
     api.getOverview(range),
     api.getSettings(),
     page === 'Applications' ? api.getAppSummaries(range) : [],
-    query ? api.getConnections(query) : [],
+    query && page === 'Connections'
+      ? readPages(query.limit, connectionBatch, (limit, offset) =>
+          api.getConnections({ ...query, limit, offset }),
+        )
+      : query
+        ? api.getConnections(query)
+        : [],
     ['Connections', 'World Map'].includes(page) ? api.getGeoNodes(range) : [],
     page === 'Firewall' ? api.listFirewallRules() : [],
-    api.listAnomalies(alertLimit),
+    readPages(alertFilter.limit, alertBatch, (limit, offset) =>
+      api.listAnomalies(limit, offset, alertFilter.unread),
+    ),
   ]);
   return { overview, settings, apps, rows, nodes, rules, alerts };
 }
@@ -46,15 +94,26 @@ export function useDashboard() {
   const [range, setRange] = useState<TimeRange>('15m');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ConnectionQuery>({});
+  const [alertFilter, setAlertFilter] = useState(latestAlerts);
   const [paused, showPaused] = useState(false);
   const frozen = useRef(false);
-  const [data, setData] = useState<Data>();
+  const [loaded, setData] = useState<Data>();
+  // The latest settings that a change reported. A snapshot can be older.
+  const [changed, setChanged] = useState<AegisSettings>();
+  const adopt = (next: AegisSettings) =>
+    setChanged((old) => (old && old.settingsVersion > next.settingsVersion ? old : next));
+  const data =
+    loaded && changed && changed.settingsVersion > loaded.settings.settingsVersion
+      ? { ...loaded, settings: changed }
+      : loaded;
   const [error, setError] = useState('');
   const [streamError, setStreamError] = useState('');
   const [subscription, resubscribe] = useState(0);
   const [toast, setToast] = useState('');
   const [queue, setQueue] = useState<AskToConnectPrompt[]>([]);
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState(true);
+  const listening = useRef<Promise<unknown>>(undefined);
+  const announced = useRef<AskToConnectPrompt[]>([]);
   const [custom, setCustom] = useState<string>();
   const [confirmation, setConfirmation] = useState<{
     binary: string;
@@ -75,6 +134,7 @@ export function useDashboard() {
   function navigate(next: Page, query = '', filters: ConnectionQuery = {}) {
     setSearch(query);
     setFilter(filters);
+    setAlertFilter(latestAlerts);
     setPage(next);
   }
   useEffect(() => {
@@ -100,11 +160,22 @@ export function useDashboard() {
       }, 50);
     };
 
+    /** Even a frozen view must not claim a protection that is gone. */
+    async function checkProtection() {
+      const { enforcementStatus, enforcementError, skippedRules } = await api.getOverview('15m');
+      const status = { enforcementStatus, enforcementError, skippedRules };
+      if (!disposed) setData((old) => old && { ...old, overview: { ...old.overview, ...status } });
+    }
+
     async function load(background = false) {
-      if (replay || (background && frozen.current)) return;
+      if (replay) return;
+      if (background && frozen.current)
+        return checkProtection().catch((e) => {
+          if (!disposed) setError(String(e));
+        });
       replay = changes();
       try {
-        const next = await snapshot(range, page, query);
+        const next = await snapshot(range, page, query, alertFilter);
         if (!disposed && !(background && frozen.current)) {
           setData(applyChanges(next, replay, range, query, Date.now()));
           setError('');
@@ -122,7 +193,7 @@ export function useDashboard() {
       clearInterval(interval);
       clearTimeout(timer);
     };
-  }, [range, page, filter, revision]);
+  }, [range, page, filter, alertFilter, revision]);
 
   // Keep the telemetry clock running across navigation and range changes.
   useEffect(() => {
@@ -140,7 +211,7 @@ export function useDashboard() {
       api.onThroughputTick((value) => publish({ type: 'tick', value })),
       api.onConnectionUpsert((value) => publish({ type: 'row', value })),
       api.onAnomalyAlert((value) => publish({ type: 'alert', value })),
-      api.onAskToConnect((p) => {
+      (listening.current = api.onAskToConnect((p) => {
         if (disposed) return;
         if (
           !p?.promptId ||
@@ -150,8 +221,19 @@ export function useDashboard() {
           setStreamError('Received an invalid connection prompt.');
           return;
         }
-        setQueue((old) => (old.some((item) => item.promptId === p.promptId) ? old : [...old, p]));
+        announced.current.push(p);
+        setQueue((old) => withNew(old, [p]));
         setAsking(true);
+      })),
+      api.onSettingsChanged((next) => {
+        if (disposed) return;
+        if (!Number.isInteger(next?.settingsVersion)) {
+          setStreamError('Received invalid settings.');
+          return;
+        }
+        adopt(next);
+        // What Windows enforces has changed as well, which only a new snapshot tells.
+        setRevision((n) => n + 1);
       }),
     ];
     subscriptions.forEach((sub) =>
@@ -170,6 +252,27 @@ export function useDashboard() {
       );
     };
   }, [subscription]);
+
+  // Rules, settings and answers settle prompts without an event, so the backend's list counts. It
+  // is read after subscribing, and what has been announced since then is added.
+  useEffect(() => {
+    let disposed = false;
+    const late = (announced.current = [] as AskToConnectPrompt[]);
+    listening.current
+      ?.catch(() => {})
+      .then(() => api.listPendingPrompts())
+      .then(
+        (pending) => {
+          if (!disposed) setQueue(withNew(pending, late));
+        },
+        (e) => {
+          if (!disposed) setStreamError('Pending requests unavailable. ' + String(e));
+        },
+      );
+    return () => {
+      disposed = true;
+    };
+  }, [revision, subscription]);
   useEffect(() => {
     const timer = setTimeout(() => setToast(''), 3500);
     return () => clearTimeout(timer);
@@ -193,18 +296,22 @@ export function useDashboard() {
       refresh();
       return true;
     } catch (e) {
-      setToast(String(e));
+      const { code } = (e ?? {}) as Partial<IpcError>;
+      setToast((code && notices[code]) ?? String(e));
+      // The view may be outdated.
+      refresh();
       return false;
     } finally {
       busy.current = false;
     }
   }
-  async function update(patch: Partial<AegisSettings>) {
+  async function update(patch: AegisSettingsPatch) {
     if (!data) {
       setToast('Settings are still loading. Please try again.');
       return false;
     }
-    return perform(() => api.updateSettings({ ...data.settings, ...patch }), 'Settings saved');
+    const { settingsVersion } = data.settings;
+    return perform(async () => adopt(await api.patchSettings(patch, settingsVersion)), 'Settings saved');
   }
   async function quickRule(exePath: string | null, allow = false, remoteIp: string | null = null) {
     if (
@@ -216,11 +323,10 @@ export function useDashboard() {
       setToast('Missing or invalid firewall target. No rule was created.');
       return false;
     }
-    const action = allow ? 'allow' : 'block';
     const name = (allow ? 'Allow ' : 'Block ') + (remoteIp ?? exePath?.split('\\').at(-1));
     return perform(
-      () => api.createFirewallRule({ name, action, target: target({ exePath, remoteIp }) }),
-      name + ' · Rule created',
+      () => api.applyQuickRule({ action: allow ? 'allow' : 'block', exePath, remoteIp }),
+      name + ' · Rule saved',
       allow ? undefined : criticalProcess(exePath),
     );
   }
@@ -242,6 +348,8 @@ export function useDashboard() {
     setSearch,
     filter,
     setFilter,
+    alertFilter,
+    setAlertFilter,
     paused,
     setPaused,
     error: error || streamError,

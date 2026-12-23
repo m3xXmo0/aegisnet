@@ -128,6 +128,19 @@ nav button:last-child:before {
 .controls .protection.warn {
   color: var(--amber);
 }
+.controls .protection.danger {
+  color: #ff737a;
+}
+.protection small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 420;
+}
 .controls .protection svg {
   height: 20px;
   width: 20px;

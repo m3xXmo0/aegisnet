@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThroughputChart } from './ThroughputChart';
 
 afterEach(() => {
@@ -9,8 +9,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('reuses the grid while time slides and invalidates on span, scale, size or pixel ratio changes', () => {
-  let resize: (width: number) => void;
+let resize: (width: number) => void;
+beforeEach(() => {
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -25,6 +25,48 @@ it('reuses the grid while time slides and invalidates on span, scale, size or pi
       disconnect() {}
     },
   );
+});
+
+it('counts the blocks since the previous point, no matter how many samples a point stands for', () => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  const chart = (samples: number, interval: number, blocks: Record<number, number>) => (
+    <ThroughputChart
+      series={Array.from({ length: samples }, (_, i) => ({
+        timestampMs: i * interval,
+        downloadBps: 1,
+        uploadBps: 1,
+        activeConnections: 7,
+        blockedCount: blocks[i] ?? 0,
+      }))}
+    />
+  );
+  const { rerender } = render(chart(3, 3600000, { 0: 4, 1: 5, 2: 6 }));
+  const canvas = screen.getByLabelText('Download and upload speed over time');
+  /** The plot is 506 px wide and starts at 76 px. */
+  function blocksAt(share: number) {
+    const move = new MouseEvent('pointermove', { bubbles: true });
+    Object.defineProperty(move, 'offsetX', { value: 76 + 506 * share });
+    fireEvent(canvas, move);
+    return screen.getByText(/ blocked in this interval/).textContent;
+  }
+  // History: every sample is a point of its own.
+  expect([0, 0.5, 1].map(blocksAt)).toEqual([
+    '4 blocked in this interval',
+    '5 blocked in this interval',
+    '6 blocked in this interval',
+  ]);
+  // Live: 101 steps for 1010 seconds, so a point stands for the last ten samples.
+  rerender(chart(1011, 1000, { 0: 1, 1: 2, 7: 3, 10: 4, 11: 5, 1010: 6 }));
+  expect([0, 1 / 101, 2 / 101, 3 / 101, 1].map(blocksAt)).toEqual([
+    '1 blocked in this interval',
+    '9 blocked in this interval',
+    '5 blocked in this interval',
+    '0 blocked in this interval',
+    '6 blocked in this interval',
+  ]);
+});
+
+it('reuses the grid while time slides and invalidates on span, scale, size or pixel ratio changes', () => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
   vi.stubGlobal(
     'Path2D',

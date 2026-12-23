@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Copy, Server, SlidersHorizontal, FlaskConical } from 'lucide-react';
 import type { Dashboard } from './dashboard';
-import type { AegisSettings } from './types/ipc';
+import type { AegisSettings, AegisSettingsPatch } from './types/ipc';
 import { aegisApi as api } from './api/client';
 import { Switch } from './components/Common';
 import { hasControls, integerInRange } from './utils/validation';
@@ -11,13 +11,19 @@ export const mcpConfig = JSON.stringify(
   null,
   2,
 );
+/** Saving anything else could undo a change from the tray. */
+function onlyChanges(values: AegisSettingsPatch, saved: AegisSettings): AegisSettingsPatch {
+  return Object.fromEntries(
+    Object.entries(values).filter(([key, value]) => value !== saved[key as keyof AegisSettings]),
+  );
+}
 export function SettingsPage({ d }: { d: Dashboard }) {
   const { settings: s, overview: o } = d.data;
-  const [edits, set] = useState<Partial<AegisSettings>>({});
+  const [edits, set] = useState<AegisSettingsPatch>({});
   const [error, setError] = useState('');
   const draft = { ...s, ...edits };
-  function edit(patch: Partial<AegisSettings>) {
-    set((old) => ({ ...old, ...patch }));
+  function edit(patch: AegisSettingsPatch) {
+    set((old) => onlyChanges({ ...old, ...patch }, s));
   }
   return (
     <div className="settingsLayout">
@@ -46,12 +52,17 @@ export function SettingsPage({ d }: { d: Dashboard }) {
             );
           setError('');
           if (
-            await d.update({
-              ...edits,
-              historyRetentionDays: Number(days),
-              uploadSpikeThresholdMbPerMin: Number(threshold),
-              geoipDbPath,
-            })
+            await d.update(
+              onlyChanges(
+                {
+                  ...edits,
+                  historyRetentionDays: Number(days),
+                  uploadSpikeThresholdMbPerMin: Number(threshold),
+                  geoipDbPath,
+                },
+                s,
+              ),
+            )
           )
             set({});
         }}

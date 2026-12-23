@@ -5,7 +5,6 @@ import {
   Network,
   Earth,
   ShieldCheck,
-  ShieldOff,
   TriangleAlert,
   Settings,
   PanelLeft,
@@ -19,7 +18,7 @@ import {
   Clock3,
 } from 'lucide-react';
 import { useDashboard, pages, type Dashboard } from './dashboard';
-import { Switch } from './components/Common';
+import { protection, Switch } from './components/Common';
 import { absolute, formatSpeed } from './utils/format';
 import { OverviewPage } from './OverviewPage';
 import { FirewallPage } from './FirewallPage';
@@ -38,7 +37,7 @@ import './styles/security.css';
 const icons = [LayoutDashboard, Blocks, Network, Earth, ShieldCheck, TriangleAlert, Settings];
 function Sidebar({ d }: { d: Dashboard }) {
   const { overview: o, settings: s } = d.data;
-  const Status = s.firewallEnabled ? ShieldCheck : ShieldOff;
+  const { label, tone, note, Icon: Status } = protection(d.data);
   const counters = [0, o.uniqueApps, o.activeConnections, 0, d.queue.length, o.unreadAnomalies, 0];
   return (
     <aside>
@@ -72,12 +71,12 @@ function Sidebar({ d }: { d: Dashboard }) {
         })}
       </nav>
       <div className="controls">
-        <div
-          className={'protection ' + (s.firewallEnabled ? 'allow' : 'warn')}
-          title={s.firewallEnabled ? 'Firewall active' : 'Firewall paused'}
-        >
+        <div className={'protection ' + tone} title={`Firewall: ${label} · ${note}`}>
           <Status />
-          <span>Firewall {s.firewallEnabled ? 'active' : 'paused'}</span>
+          <span>
+            {label}
+            <small>{note}</small>
+          </span>
         </div>
         <div>
           <span>Firewall</span>

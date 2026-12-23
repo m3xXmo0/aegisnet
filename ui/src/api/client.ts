@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   AEGIS_EVENTS,
   type AegisSettings,
+  type AegisSettingsPatch,
   type AnomalyAlert,
   type AppTrafficSummary,
   type AskToConnectDecision,
@@ -15,6 +16,7 @@ import {
   type GeoMapNode,
   type IpcError,
   type OverviewSnapshot,
+  type QuickRuleRequest,
   type ThroughputSample,
   type TimeRange,
 } from '../types/ipc';
@@ -108,17 +110,33 @@ export const aegisApi = {
     return invoke<void>('delete_firewall_rule', { ruleId });
   },
 
-  async listAnomalies(limit?: number): Promise<AnomalyAlert[]> {
+  async applyQuickRule(request: QuickRuleRequest): Promise<FirewallRule> {
     const mock = await backend();
-    if (mock) return mock.listAnomalies(limit);
+    if (mock) return mock.applyQuickRule(request);
+    return invoke<FirewallRule>('apply_quick_rule', { request });
+  },
 
-    return invoke<AnomalyAlert[]>('list_anomalies', { limit });
+  async listAnomalies(
+    limit?: number,
+    offset?: number,
+    unacknowledgedOnly?: boolean,
+  ): Promise<AnomalyAlert[]> {
+    const mock = await backend();
+    if (mock) return mock.listAnomalies(limit, offset, unacknowledgedOnly);
+
+    return invoke<AnomalyAlert[]>('list_anomalies', { limit, offset, unacknowledgedOnly });
   },
 
   async acknowledgeAnomaly(alertId: string): Promise<void> {
     const mock = await backend();
     if (mock) return mock.acknowledgeAnomaly(alertId);
     return invoke<void>('acknowledge_anomaly', { alertId });
+  },
+
+  async listPendingPrompts(): Promise<AskToConnectPrompt[]> {
+    const mock = await backend();
+    if (mock) return mock.listPendingPrompts();
+    return invoke<AskToConnectPrompt[]>('list_pending_prompts');
   },
 
   async respondAskToConnect(decision: AskToConnectDecision): Promise<FirewallRule | null> {
@@ -133,10 +151,10 @@ export const aegisApi = {
     return invoke<AegisSettings>('get_settings');
   },
 
-  async updateSettings(settings: AegisSettings): Promise<AegisSettings> {
+  async patchSettings(patch: AegisSettingsPatch, expectedVersion: number): Promise<AegisSettings> {
     const mock = await backend();
-    if (mock) return mock.updateSettings(settings);
-    return invoke<AegisSettings>('update_settings', { settings });
+    if (mock) return mock.patchSettings(patch, expectedVersion);
+    return invoke<AegisSettings>('patch_settings', { patch, expectedVersion });
   },
 
   async onThroughputTick(cb: (sample: ThroughputSample) => void): Promise<UnlistenFn> {
@@ -172,5 +190,12 @@ export const aegisApi = {
     if (mock) return mock.prompts.subscribe(cb);
 
     return listen<AskToConnectPrompt>(AEGIS_EVENTS.ASK_TO_CONNECT, (e) => cb(e.payload));
+  },
+
+  async onSettingsChanged(cb: (settings: AegisSettings) => void): Promise<UnlistenFn> {
+    const mock = await backend();
+    if (mock) return mock.settingsChanges.subscribe(cb);
+
+    return listen<AegisSettings>(AEGIS_EVENTS.SETTINGS_CHANGED, (e) => cb(e.payload));
   },
 };

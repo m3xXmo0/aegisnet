@@ -10,17 +10,18 @@ import { Dialog } from './Dialog';
 export function AskToConnectModal({ d, prompt: p }: { d: Dashboard; prompt: AskToConnectPrompt }) {
   const [scope, setScope] = useState<AskToConnectDecision['scope']>('endpoint');
   const [remember, setRemember] = useState(false);
-  async function decide(action: 'allow' | 'block') {
-    if (
-      await d.perform(
-        () => api.respondAskToConnect({ promptId: p.promptId, action, remember, scope }),
-        action === 'allow' ? 'Connection allowed' : 'Connection blocked',
-        action === 'block' ? criticalProcess(p.process.exePath, p.process.name) : undefined,
-      )
-    ) {
-      d.setQueue((queue) => queue.filter((item) => item.promptId !== p.promptId));
-    }
-  }
+  const settle = () => d.setQueue((queue) => queue.filter((item) => item.promptId !== p.promptId));
+  const decide = (action: 'allow' | 'block') =>
+    d.perform(
+      () =>
+        api.respondAskToConnect({ promptId: p.promptId, action, remember, scope }).then(settle, (e) => {
+          // Settled elsewhere. It must not keep the others waiting.
+          if (e?.code === 'PROMPT_NOT_FOUND') settle();
+          throw e;
+        }),
+      action === 'allow' ? 'Decision recorded · Allow' : 'Decision recorded · Block',
+      action === 'block' ? criticalProcess(p.process.exePath, p.process.name) : undefined,
+    );
   return (
     <Dialog
       title={'Ask-to-Connect · ' + d.queue.length + ' pending'}

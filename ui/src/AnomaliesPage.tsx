@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Check, ShieldBan, Copy, TriangleAlert } from 'lucide-react';
-import type { Dashboard } from './dashboard';
+import { alertBatch, type Dashboard } from './dashboard';
 import { aegisApi as api } from './api/client';
 import { absolute, matches, country, flag } from './utils/format';
 import type { AnomalyAlert } from './types/ipc';
@@ -27,7 +27,8 @@ export function forensicPrompt(a: AnomalyAlert) {
 }
 export function AnomaliesPage({ d }: { d: Dashboard }) {
   const [severity, choose] = useState('');
-  const [unread, filter] = useState(false);
+  const { unread, limit } = d.alertFilter;
+  const moreAvailable = d.data.alerts.length >= limit;
   const alerts = d.data.alerts.filter(
     (a) =>
       (!severity || a.severity === severity) &&
@@ -48,12 +49,15 @@ export function AnomaliesPage({ d }: { d: Dashboard }) {
     <>
       <div className="toolbar">
         <div className="segments">
-          <button aria-pressed={!unread} onClick={() => filter(false)}>
-            All
-          </button>
-          <button aria-pressed={unread} onClick={() => filter(true)}>
-            Unacknowledged
-          </button>
+          {[false, true].map((choice) => (
+            <button
+              key={String(choice)}
+              aria-pressed={unread === choice}
+              onClick={() => d.setAlertFilter({ unread: choice, limit: alertBatch })}
+            >
+              {choice ? 'Unread' : 'All'}
+            </button>
+          ))}
         </div>
         <select aria-label="Severity" value={severity} onChange={(e) => choose(e.target.value)}>
           <option value="">All severities</option>
@@ -63,7 +67,9 @@ export function AnomaliesPage({ d }: { d: Dashboard }) {
             </option>
           ))}
         </select>
-        <span className="muted">{alerts.length} alerts</span>
+        <span className="muted">
+          {alerts.length} {moreAvailable ? 'matching alerts loaded' : 'alerts'}
+        </span>
       </div>
       {!alerts.length && <div className="panel empty">No alerts match these filters.</div>}
       {alerts.map((a) => (
@@ -107,6 +113,14 @@ export function AnomaliesPage({ d }: { d: Dashboard }) {
           </div>
         </section>
       ))}
+      {moreAvailable && (
+        <button
+          className="button more"
+          onClick={() => d.setAlertFilter({ unread, limit: limit + alertBatch })}
+        >
+          Load older alerts
+        </button>
+      )}
     </>
   );
 }

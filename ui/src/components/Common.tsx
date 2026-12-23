@@ -1,8 +1,49 @@
 import { useMemo, useState } from 'react';
-import { Ban, Check, Box, Cloud, Settings, TriangleAlert, Bot, Gamepad2 } from 'lucide-react';
+import {
+  Ban,
+  Check,
+  Box,
+  Cloud,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  TriangleAlert,
+  Bot,
+  Gamepad2,
+} from 'lucide-react';
 import { pngSource } from '../utils/icon';
 import type { AppTrafficSummary } from '../types/ipc';
 import type { Dashboard } from '../dashboard';
+const protections = {
+  active: ['Active', 'allow', ShieldCheck],
+  disabled: ['Disabled', 'warn', ShieldOff],
+  not_elevated: ['Monitor Only — Not Elevated', 'warn', ShieldAlert],
+  unavailable: ['WFP Unavailable', 'danger', ShieldAlert],
+} as const;
+/** What Windows really enforces, which can be less than the switch promises. */
+export function protection({ overview: o, settings: s }: Dashboard['data']) {
+  const state = s.firewallEnabled ? o.enforcementStatus : 'disabled';
+  const [label, tone, Icon] = protections[state];
+  const skipped = state === 'active' ? o.skippedRules : [];
+  const n = skipped.length;
+  const notes = {
+    active: [
+      o.isMockMode ? 'Simulated' : 'Windows Filtering Platform',
+      ...(n ? [n + (n === 1 ? ' rule' : ' rules') + ' not enforced'] : []),
+    ].join(' · '),
+    disabled: 'Nothing is blocked',
+    not_elevated: 'Rules are not enforced',
+    unavailable: o.enforcementError ?? 'Rules are not enforced',
+  };
+  return {
+    label,
+    tone: n ? 'warn' : tone,
+    Icon: n ? ShieldAlert : Icon,
+    note: notes[state],
+    skipped,
+  };
+}
 export function Switch({
   label,
   on,

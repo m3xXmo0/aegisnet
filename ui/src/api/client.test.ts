@@ -31,7 +31,7 @@ it('routes scaffold reads and writes to one simulation while retaining elevation
   const [o, s] = await Promise.all([api.getOverview('15m'), api.getSettings()]);
   expect(o.isElevated).toBe(false);
   expect(o.series.length).toBeGreaterThan(0);
-  await api.updateSettings({ ...s, firewallEnabled: false });
+  await api.patchSettings({ firewallEnabled: false }, s.settingsVersion);
   expect((await api.getOverview('24h')).firewallEnabled).toBe(false);
   expect(invoke).toHaveBeenCalledTimes(1);
 });
@@ -48,6 +48,28 @@ it('keeps live connections, decisions and listeners on Tauri', async () => {
   );
   expect(invoke).toHaveBeenCalledWith('acknowledge_anomaly', { alertId: 'alert' });
   expect(listen).toHaveBeenCalledWith('aegis://ask-to-connect', expect.any(Function));
+});
+it('sends the hardened commands with the argument names of the backend', async () => {
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  invoke.mockResolvedValueOnce({ isMockMode: false });
+  const { aegisApi: api } = await import('./client');
+  const request = { action: 'block', exePath: 'C:\\app.exe', remoteIp: null } as const;
+  await api.patchSettings({ firewallEnabled: false }, 7);
+  await api.applyQuickRule(request);
+  await api.listAnomalies(200, 400, true);
+  await api.listPendingPrompts();
+  expect(invoke.mock.calls.slice(1)).toEqual([
+    ['patch_settings', { patch: { firewallEnabled: false }, expectedVersion: 7 }],
+    ['apply_quick_rule', { request }],
+    ['list_anomalies', { limit: 200, offset: 400, unacknowledgedOnly: true }],
+    ['list_pending_prompts'],
+  ]);
+  const changed = vi.fn();
+  await api.onSettingsChanged(changed);
+  const [event, emit] = listen.mock.calls[0];
+  expect(event).toBe('aegis://settings-changed');
+  emit({ payload: { settingsVersion: 8 } });
+  expect(changed).toHaveBeenCalledExactlyOnceWith({ settingsVersion: 8 });
 });
 it('keeps rejections of commands readable and their code available', async () => {
   vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });

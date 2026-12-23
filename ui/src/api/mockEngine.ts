@@ -1,5 +1,6 @@
 import type {
   AegisSettings,
+  AegisSettingsPatch,
   AnomalyAlert,
   AppTrafficSummary,
   AskToConnectDecision,
@@ -8,15 +9,19 @@ import type {
   ConnectionRecord,
   CreateFirewallRuleRequest,
   FirewallRule,
+  FirewallRuleTarget,
   GeoMapNode,
+  IpcErrorCode,
   OverviewSnapshot,
+  QuickRuleRequest,
+  RuleAction,
   ThroughputSample,
   TimeRange,
 } from '../types/ipc';
 import { total } from '../utils/format';
 import { durations, matchesConnection, newestFirst } from './connections';
 import { routes } from './fixtures';
-import { applies, target } from './rules';
+import { applies, covers, expired, sameNetwork, target, type Flow } from './rules';
 
 const day = 86400000;
 const defaults: AegisSettings = {
@@ -31,6 +36,12 @@ const defaults: AegisSettings = {
   mcpServerEnabled: true,
   geoipDbPath: null,
 };
+const defaultPriority = 100;
+const verbs = { allow: 'Allow', block: 'Block', ask: 'Ask' };
+const ipcError = (code: IpcErrorCode, message: string) => Object.assign(Error(message), { code });
+/** Whether a target covers only a part of a program's traffic. */
+const narrowed = (t: FirewallRuleTarget) =>
+  !!(t.remoteIp || t.remoteCidr || t.domain || t.remotePort || t.protocol);
 const pick = <T>(items: T[]) => items[Math.floor(Math.random() * items.length)];
 const unique = (values: (string | undefined | null)[]) => [
   ...new Set(values.filter((v): v is string => !!v)),
@@ -86,6 +97,7 @@ export class MockEngine {
   readonly connections = channel<ConnectionRecord>();
   readonly anomalies = channel<AnomalyAlert>();
   readonly prompts = channel<AskToConnectPrompt>();
+  readonly settingsChanges = channel<AegisSettings>();
   constructor(private elevated = true) {
     const now = Date.now();
     this.createFirewallRule({
@@ -128,35 +140,60 @@ export class MockEngine {
     this.simulateAnomaly(0, now - 10000);
     this.measure(now);
   }
-  private historical(timestampMs: number): ThroughputSample {
+  /** How many connections were blocked in an interval, both ends included. */
+  private blocks(from: number, to: number) {
+    return this.rows.filter((r) => r.action === 'block' && r.firstSeenMs >= from && r.firstSeenMs <= to)
+      .length;
+  }
+  private historical(timestampMs: number, from = timestampMs - 999, to = timestampMs): ThroughputSample {
     const t = timestampMs / 1000;
     return {
       timestampMs,
       downloadBps: Math.round(17000000 * wave(t)),
       uploadBps: Math.round(5000000 * wave(t * 1.3)),
       activeConnections: 40 + Math.floor(wave(t / 3) * 30),
-      blockedCount: Math.floor(wave(t / 5) * 12),
+      blockedCount: this.blocks(from, to),
     };
   }
-  private policy(row: ConnectionRecord, newAttempt = true) {
-    if (!this.settings.firewallEnabled) return 'allow';
-    const rule = this.rules.find(
-      (r) =>
-        r.enabled && (r.expiresAtMs == null || r.expiresAtMs > Date.now()) && applies(r.target, row),
-    );
-    if (rule) {
-      if (newAttempt) rule.hitCount++;
-      return rule.action;
+  // The decisions follow crates/aegis-firewall: `StoredRule::weight`, `Policy::decide` and
+  // `add_quick_rule`. The tests are the same, too.
+  private weight({ id, action, priority }: Pick<FirewallRule, 'id' | 'action' | 'priority'>) {
+    const saved = this.sessionOnly.has(id) ? 0 : 2;
+    return priority * 8 + { ask: 0, allow: saved + 1, block: saved + 2 }[action];
+  }
+  /** The live rule that decides, the latest one of several equal ones. */
+  private strongest(matches: (rule: FirewallRule) => boolean) {
+    return this.rules
+      .filter((r) => r.enabled && !expired(r) && matches(r))
+      .sort((a, b) => this.weight(a) - this.weight(b))
+      .at(-1);
+  }
+  verdict(flow: Flow): { action: RuleAction; ask: boolean; rule?: FirewallRule } {
+    const { firewallEnabled, askToConnectEnabled, defaultOutboundAction } = this.settings;
+    if (!firewallEnabled) return { action: 'allow', ask: false };
+    const rule = this.strongest((r) => applies(r.target, flow));
+    if (rule) return { action: rule.action, ask: rule.action === 'ask', rule };
+    if (defaultOutboundAction === 'block') {
+      // Without name resolution no rule could make a program work.
+      const essential = flow.process.name === 'svchost.exe' && flow.remotePort === 53;
+      return essential ? { action: 'allow', ask: false } : { action: 'block', ask: askToConnectEnabled };
     }
-    return this.settings.askToConnectEnabled ? 'ask' : this.settings.defaultOutboundAction;
+    const ask = askToConnectEnabled || defaultOutboundAction === 'ask';
+    return { action: ask ? 'ask' : 'allow', ask };
+  }
+  /** Without elevation every connection goes through, whatever the rules say. */
+  private enforced(action: RuleAction) {
+    return action === 'block' && !this.elevated ? 'allow' : action;
   }
   private open(route: (typeof routes)[number], when: number) {
     const { weight, ...info } = route;
+    const { action, ask, rule } = this.verdict(route);
+    if (rule) rule.hitCount++;
     const row: ConnectionRecord = {
       ...info,
       id: id(),
       direction: 'outbound',
-      action: 'allow',
+      action: this.enforced(action),
       localIp: '192.168.1.42',
       localPort: 49152 + Math.floor(Math.random() * 16000),
       firstSeenMs: Math.round(when),
@@ -167,19 +204,9 @@ export class MockEngine {
       uploadBps: 0,
       isActive: true,
     };
-    row.action = this.policy(row);
-    row.isActive = row.action === 'allow';
+    row.isActive = row.action !== 'block';
     this.rows.unshift(row);
-    if (
-      row.action === 'ask' &&
-      ![...this.pending.values()].some(
-        (p) =>
-          p.process.exePath === route.process.exePath &&
-          p.remoteIp === route.remoteIp &&
-          p.remotePort === route.remotePort,
-      )
-    )
-      this.ask(route);
+    if (ask && !this.asked(route)) this.ask(route);
     return row;
   }
   private measure(now: number) {
@@ -207,10 +234,7 @@ export class MockEngine {
       downloadBps,
       uploadBps,
       activeConnections: active.length,
-      blockedCount: this.rows.reduce(
-        (count, r) => count + Number(r.action === 'block' && r.lastSeenMs >= now - durations['15m']),
-        0,
-      ),
+      blockedCount: this.blocks(this.samples.at(-1)!.timestampMs + 1, now),
     };
     this.samples = [...this.samples.slice(-899), sample];
     this.ticks.emit(sample);
@@ -250,19 +274,16 @@ export class MockEngine {
       .map((r) => ({ ...r }));
   }
   getAppSummaries(range: TimeRange): AppTrafficSummary[] {
+    const { firewallEnabled, askToConnectEnabled, defaultOutboundAction } = this.settings;
+    const unknown =
+      defaultOutboundAction === 'allow' && askToConnectEnabled ? 'ask' : defaultOutboundAction;
     return group(this.getConnections({ range }), (r) => r.process.exePath)
       .map((rows) => {
         const { process, lastSeenMs } = rows[0];
-        const rule = this.rules.find(
-          ({ target: t, enabled, expiresAtMs }) =>
-            enabled &&
-            (!expiresAtMs || expiresAtMs > Date.now()) &&
-            t.exePath === process.exePath &&
-            !t.domain &&
-            !t.remoteIp &&
-            !t.remoteCidr &&
-            !t.protocol &&
-            !t.remotePort &&
+        const rule = this.strongest(
+          ({ target: t }) =>
+            t.exePath?.toLowerCase() === process.exePath.toLowerCase() &&
+            !narrowed(t) &&
             t.direction !== 'inbound',
         );
         return {
@@ -274,9 +295,7 @@ export class MockEngine {
           activeConnections: rows.filter((r) => r.isActive).length,
           uniqueCountries: unique(rows.map((r) => r.geo?.countryCode)).length,
           uniqueDomains: unique(rows.map((r) => r.domain)).length,
-          firewallStatus: this.settings.firewallEnabled
-            ? (rule?.action ?? this.settings.defaultOutboundAction)
-            : ('allow' as const),
+          firewallStatus: firewallEnabled ? (rule?.action ?? unknown) : ('allow' as const),
         };
       })
       .sort((a, b) => total(b) - total(a));
@@ -303,10 +322,16 @@ export class MockEngine {
     const series =
       range === '15m'
         ? this.samples
-        : Array.from({ length: 150 }, (_, i) =>
-            this.historical(Math.floor(latest.timestampMs / interval) * interval - (149 - i) * interval),
-          ).concat(latest);
+        : Array.from({ length: 150 }, (_, i) => {
+            const start = (Math.floor(latest.timestampMs / interval) - 149 + i) * interval;
+            return this.historical(start, start, start + interval - 1);
+          });
     const totals = bytes(rows);
+    const enforcementStatus = !this.settings.firewallEnabled
+      ? 'disabled'
+      : this.elevated
+        ? 'active'
+        : 'not_elevated';
     return {
       totalBytesSent: totals.bytesSent,
       totalBytesReceived: totals.bytesReceived,
@@ -320,23 +345,24 @@ export class MockEngine {
       askToConnectEnabled: this.settings.askToConnectEnabled,
       isElevated: this.elevated,
       isMockMode: true,
-      enforcementStatus: !this.settings.firewallEnabled
-        ? 'disabled'
-        : this.elevated
-          ? 'active'
-          : 'not_elevated',
+      enforcementStatus,
       enforcementError: null,
-      skippedRules: [],
+      skippedRules: this.rules
+        .filter((r) => enforcementStatus === 'active' && r.enabled && expired(r))
+        .map(({ id, name }) => ({ id, name, reason: 'the rule has expired' })),
       series,
       topApps: apps.slice(0, 6),
     };
   }
   listFirewallRules() {
-    return this.rules.filter((r) => !this.sessionOnly.has(r.id)).map((r) => ({ ...r }));
+    return this.rules
+      .filter((r) => !this.sessionOnly.has(r.id))
+      .sort((a, b) => b.priority - a.priority)
+      .map((r) => ({ ...r }));
   }
-  createFirewallRule(request: CreateFirewallRuleRequest) {
+  createFirewallRule(request: CreateFirewallRuleRequest, sessionOnly = false) {
     const rule: FirewallRule = {
-      priority: 100,
+      priority: defaultPriority,
       notes: null,
       expiresAtMs: null,
       ...request,
@@ -345,33 +371,102 @@ export class MockEngine {
       hitCount: 0,
       enabled: true,
     };
-    this.rules.unshift(rule);
-    this.rules.sort((a, b) => b.priority - a.priority);
+    this.rules.push(rule);
+    if (sessionOnly) this.sessionOnly.add(rule.id);
     this.enforce();
     return { ...rule };
   }
+  /** Rules and settings also decide about open connections and pending prompts. */
   private enforce() {
     for (const r of this.rows) {
-      if (r.isActive && this.policy(r, false) === 'block') {
+      const action = r.isActive ? this.enforced(this.verdict(r).action) : r.action;
+      if (action === r.action) continue;
+      r.action = action;
+      if (action === 'block') {
         r.isActive = false;
         r.uploadBps = r.downloadBps = 0;
-        this.connections.emit({ ...r });
       }
+      this.connections.emit({ ...r });
     }
+    for (const p of this.pending.values()) if (!this.verdict(p).ask) this.pending.delete(p.promptId);
+  }
+  /** Session rules cannot be changed. */
+  private saved(ruleId: string) {
+    const rule = this.rules.find((r) => r.id === ruleId && !this.sessionOnly.has(ruleId));
+    if (!rule) throw Error(`firewall rule ${ruleId} not found`);
+    return rule;
   }
   toggleFirewallRule(ruleId: string, enabled: boolean) {
-    const rule = this.rules.find((r) => r.id === ruleId);
-    if (!rule) throw Error('Rule no longer exists');
+    const rule = this.saved(ruleId);
     rule.enabled = enabled;
     this.enforce();
     return { ...rule };
   }
   deleteFirewallRule(ruleId: string) {
-    this.rules = this.rules.filter((r) => r.id !== ruleId);
+    this.rules.splice(this.rules.indexOf(this.saved(ruleId)), 1);
     this.enforce();
   }
-  listAnomalies(limit = 200) {
-    return this.alerts.slice(0, limit);
+  applyQuickRule({ action, exePath, remoteIp }: QuickRuleRequest) {
+    if (!exePath && !remoteIp) throw Error('neither a program nor an address is given');
+    const quick = target({ exePath, remoteIp });
+    const sameProgram = (t: FirewallRuleTarget) => t.exePath?.toLowerCase() === exePath?.toLowerCase();
+    const isException = (t: FirewallRuleTarget) =>
+      (!!t.exePath && !exePath) || (!remoteIp && narrowed(t));
+    const sameScope = ({ target: t }: FirewallRule) =>
+      sameProgram(t) &&
+      sameNetwork(t, quick) &&
+      !t.domain &&
+      t.direction !== 'inbound' &&
+      !isException(t);
+    const meets = ({ target: t }: FirewallRule) =>
+      t.direction !== 'inbound' &&
+      (!t.exePath || !exePath || sameProgram(t)) &&
+      (!remoteIp ||
+        (covers(t, remoteIp) &&
+          (!t.domain || routes.some((r) => r.domain === t.domain && r.remoteIp === remoteIp))));
+
+    const opposite = this.rules.filter((r) => r.action !== action && r.action !== 'ask' && sameScope(r));
+    const rival = this.strongest(
+      (r) =>
+        r.action !== action &&
+        !opposite.includes(r) &&
+        meets(r) &&
+        (action === 'block' || !isException(r.target)),
+    );
+    let priority = defaultPriority;
+    if (rival && this.weight(rival) > this.weight({ id: '', action, priority })) {
+      if (rival.priority === 65535)
+        throw Error(`the rule "${rival.name}" has the highest priority there is`);
+      priority = rival.priority + 1;
+    }
+    for (const rule of opposite) rule.enabled = false;
+    const earlier = this.rules.find(
+      (r) =>
+        r.action === action &&
+        !this.sessionOnly.has(r.id) &&
+        r.expiresAtMs === null &&
+        !r.target.remotePort &&
+        !r.target.protocol &&
+        sameScope(r),
+    );
+    if (!earlier) {
+      const subject = [exePath?.split(/[\\/]/).at(-1), remoteIp].filter(Boolean).join(' · ');
+      return this.createFirewallRule({
+        name: verbs[action] + ' ' + subject,
+        action,
+        target: quick,
+        priority,
+      });
+    }
+    earlier.enabled = true;
+    earlier.priority = Math.max(earlier.priority, priority);
+    this.enforce();
+    return { ...earlier };
+  }
+  listAnomalies(limit = 200, offset = 0, unacknowledgedOnly = false) {
+    return this.alerts
+      .filter((a) => !unacknowledgedOnly || !a.acknowledged)
+      .slice(offset, offset + limit);
   }
   acknowledgeAnomaly(alertId: string) {
     this.alerts = this.alerts.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a));
@@ -431,9 +526,17 @@ export class MockEngine {
       countryCode: geo.countryCode,
       acknowledged: false,
     };
-    this.alerts = [alert, ...this.alerts].slice(0, 200);
+    this.alerts = [alert, ...this.alerts];
     this.anomalies.emit(alert);
     return alert;
+  }
+  listPendingPrompts() {
+    return [...this.pending.values()];
+  }
+  private asked(route: (typeof routes)[number]) {
+    return this.listPendingPrompts().some(
+      (p) => p.process.exePath === route.process.exePath && p.remoteIp === route.remoteIp,
+    );
   }
   private ask(route: (typeof routes)[number]) {
     const prompt = { ...route, promptId: id(), createdAtMs: Date.now() };
@@ -441,37 +544,47 @@ export class MockEngine {
     this.prompts.emit(prompt);
     return prompt;
   }
-  simulateAsk() {
-    return this.ask(pick([routes[8], routes[6], routes[7]]));
+  simulateAsk(route?: (typeof routes)[number]) {
+    // An answer has no effect on a program that a rule already covers.
+    const unknown = routes.filter((r) => !this.verdict(r).rule && !this.asked(r));
+    return this.ask(route ?? pick(unknown.length ? unknown : routes));
   }
-  respondAskToConnect(d: AskToConnectDecision) {
-    const p = this.pending.get(d.promptId);
-    if (!p) throw Error('Prompt already resolved');
-    this.pending.delete(d.promptId);
-    const fields =
-      d.scope === 'app' ? {} : { remoteIp: p.remoteIp, remotePort: p.remotePort, protocol: p.protocol };
-    const request = {
-      name: d.action + ' ' + p.process.name + (d.scope === 'app' ? '' : ' · ' + p.remoteIp),
-      action: d.action,
-      target: target({ exePath: p.process.exePath, ...fields }),
+  respondAskToConnect({ promptId, action, scope, remember }: AskToConnectDecision) {
+    const p = this.pending.get(promptId);
+    if (!p)
+      throw ipcError(
+        'PROMPT_NOT_FOUND',
+        `ask-to-connect prompt ${promptId} not found or already resolved`,
+      );
+    this.pending.delete(promptId);
+    if (action === 'ask') return null;
+    const endpoint = scope === 'endpoint' && {
+      domain: p.domain,
+      remoteIp: p.domain ? null : p.remoteIp,
+      remotePort: p.remotePort,
+      protocol: p.protocol,
     };
-    const rule = this.createFirewallRule(request);
-    if (!d.remember) {
-      this.sessionOnly.add(rule.id);
-    }
-    this.rows = this.rows.map((r) =>
-      r.action === 'ask' && applies(rule.target, r)
-        ? { ...r, action: d.action, isActive: d.action === 'allow' }
-        : r,
+    const rule = this.createFirewallRule(
+      {
+        name: verbs[action] + ' ' + p.process.name + (endpoint ? ' · ' + (p.domain ?? p.remoteIp) : ''),
+        action,
+        target: target({ exePath: p.process.exePath, ...endpoint }),
+        // Not below the rule that asked, or the answer would never win.
+        priority: Math.max(defaultPriority, this.verdict(p).rule?.priority ?? 0),
+      },
+      !remember,
     );
-    return d.remember ? rule : null;
+    return remember ? rule : null;
   }
   getSettings() {
     return { ...this.settings };
   }
-  updateSettings(settings: AegisSettings) {
-    this.settings = { ...settings };
+  patchSettings(patch: AegisSettingsPatch, expectedVersion: number) {
+    if (expectedVersion !== this.settings.settingsVersion)
+      throw ipcError('SETTINGS_CONFLICT', 'the settings have been changed elsewhere in the meantime');
+    this.settings = { ...this.settings, ...patch, settingsVersion: expectedVersion + 1 };
     this.enforce();
+    this.settingsChanges.emit(this.getSettings());
     return this.getSettings();
   }
 }

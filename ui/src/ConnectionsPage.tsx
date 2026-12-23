@@ -175,7 +175,10 @@ export function ConnectionsPage({ d }: { d: Dashboard }) {
         {limit >= rows.length && moreAvailable && (
           <button
             className="button more"
-            onClick={() => d.setFilter({ ...q, limit: fetched + connectionBatch })}
+            onClick={() => {
+              show((n) => n + 100);
+              d.setFilter({ ...q, limit: fetched + connectionBatch });
+            }}
           >
             Load older records
           </button>

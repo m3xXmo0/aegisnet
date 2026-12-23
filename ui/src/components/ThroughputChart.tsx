@@ -78,7 +78,12 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
     cursor === undefined || width <= 0
       ? 0
       : Math.round(Math.max(0, Math.min(1, (cursor - left) / width)) * count);
-  const point = series[Math.round((bucket * (series.length - 1)) / count)];
+  const plotted = (i: number) => Math.round((i * (series.length - 1)) / count);
+  const point = series[plotted(bucket)];
+  // The line skips samples if there are too many, but none of their blocks may get lost.
+  const blocked = series
+    .slice(bucket && plotted(bucket - 1) + 1, plotted(bucket) + 1)
+    .reduce((sum, s) => sum + s.blockedCount, 0);
   const crossX = left + (width * bucket) / count;
   useEffect(() => {
     if (!ref.current) return;
@@ -138,7 +143,7 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
         const path = new Path2D();
         let lastY = 0;
         for (let i = 0; i <= count; i++) {
-          const j = Math.round((i * (series.length - 1)) / count);
+          const j = plotted(i);
           const value = series[j][key] * mix + (old[j]?.[key] ?? 0) * (1 - mix);
           const x = left + (width * i) / count,
             y = top + height * (1 - value / (4 * step));
@@ -195,7 +200,8 @@ export function ThroughputChart({ series }: { series: ThroughputSample[] }) {
             <strong>{absolute(point.timestampMs)}</strong>
             <div className="down">Download {formatSpeed(point.downloadBps)}</div>
             <div className="up">Upload {formatSpeed(point.uploadBps)}</div>
-            {point.activeConnections} active · {point.blockedCount} blocked
+            <div>{point.activeConnections} active</div>
+            <div>{blocked} blocked in this interval</div>
           </div>
         </>
       )}

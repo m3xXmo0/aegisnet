@@ -1,5 +1,10 @@
 import ipaddr from 'ipaddr.js';
-import type { ConnectionRecord, FirewallRuleTarget } from '../types/ipc';
+import type { ConnectionRecord, Direction, FirewallRule, FirewallRuleTarget } from '../types/ipc';
+/** A connection, or a prompt about one, which is always outbound. */
+export type Flow = Pick<
+  ConnectionRecord,
+  'process' | 'protocol' | 'remoteIp' | 'remotePort' | 'domain'
+> & { direction?: Direction };
 export function target(fields: Partial<FirewallRuleTarget>): FirewallRuleTarget {
   return {
     exePath: null,
@@ -55,22 +60,31 @@ export function criticalProcess(...identifiers: (string | null | undefined)[]) {
     if (name && critical.has(name)) return name;
   }
 }
-export function applies(t: FirewallRuleTarget, row: ConnectionRecord) {
+export const expired = ({ expiresAtMs }: FirewallRule) =>
+  expiresAtMs !== null && expiresAtMs <= Date.now();
+
+type Addresses = Pick<FirewallRuleTarget, 'remoteIp' | 'remoteCidr'>;
+function network({ remoteIp, remoteCidr }: Addresses) {
+  if (!remoteIp) return remoteCidr ? ipaddr.parseCIDR(remoteCidr) : undefined;
+  const ip = ipaddr.process(remoteIp);
+  return [ip, ip.toByteArray().length * 8] as const;
+}
+/** Compares any notation, so that `1.1.1.1` equals `1.1.1.1/32`. */
+export const sameNetwork = (a: Addresses, b: Addresses) => String(network(a)) === String(network(b));
+export function covers(addresses: Addresses, ip: string) {
+  const net = network(addresses);
+  if (!net) return true;
+  const addr = ipaddr.process(ip);
+  return addr.kind() === net[0].kind() && addr.match(net[0], net[1]);
+}
+export function applies(t: FirewallRuleTarget, row: Flow) {
   if (
     (t.exePath && t.exePath.toLowerCase() !== row.process.exePath.toLowerCase()) ||
     (t.protocol && t.protocol !== row.protocol) ||
-    (t.direction && t.direction !== row.direction) ||
+    (t.direction && t.direction !== (row.direction ?? 'outbound')) ||
     (t.remotePort && t.remotePort !== row.remotePort) ||
     (t.domain && t.domain.toLowerCase() !== row.domain?.toLowerCase())
   )
     return false;
-  if (t.remoteIp || t.remoteCidr) {
-    const addr = ipaddr.parse(row.remoteIp);
-    if (t.remoteIp && ipaddr.parse(t.remoteIp).toString() !== addr.toString()) return false;
-    if (t.remoteCidr) {
-      const [subnet, bits] = ipaddr.parseCIDR(t.remoteCidr);
-      return addr.kind() === subnet.kind() && addr.match(subnet, bits);
-    }
-  }
-  return true;
+  return covers(t, row.remoteIp);
 }

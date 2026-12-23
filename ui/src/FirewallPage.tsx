@@ -1,34 +1,28 @@
 import { useState } from 'react';
-import { ShieldCheck, ShieldOff, Trash2, Plus } from 'lucide-react';
+import { Trash2, Plus } from 'lucide-react';
 import type { Dashboard } from './dashboard';
-import { Switch } from './components/Common';
+import { protection, Switch } from './components/Common';
 import { Dialog } from './components/Dialog';
 import { aegisApi as api } from './api/client';
 import { matches, absolute } from './utils/format';
-import { criticalProcess } from './api/rules';
+import { criticalProcess, expired } from './api/rules';
 export function FirewallPage({ d }: { d: Dashboard }) {
-  const { settings: s, overview: o } = d.data;
+  const s = d.data.settings;
+  const { label, tone, note, Icon, skipped } = protection(d.data);
   const [deletingId, remove] = useState<string>();
   const deleting = d.data.rules.find((rule) => rule.id === deletingId);
   const rules = d.data.rules.filter((r) =>
     matches(d.search, r.name, r.action, r.notes, ...Object.values(r.target)),
   );
-  const Icon = s.firewallEnabled ? ShieldCheck : ShieldOff;
   return (
     <>
       <section className="panel securityBar">
         <div>
-          <h2 className={s.firewallEnabled ? 'allow' : 'warn'}>
+          <h2 className={tone}>
             <Icon />
-            Firewall {s.firewallEnabled ? 'on' : 'off'}
+            {label}
           </h2>
-          <p>
-            {o.isMockMode
-              ? 'Simulated WFP rules'
-              : o.isElevated
-                ? 'Windows Filtering Platform'
-                : 'Read-only monitoring'}
-          </p>
+          <p>{note}</p>
         </div>
         <div>
           Default outbound{' '}
@@ -43,6 +37,18 @@ export function FirewallPage({ d }: { d: Dashboard }) {
           />
         </div>
       </section>
+      {!!skipped.length && (
+        <div className="banner warn skipped">
+          <strong>Windows does not enforce these rules</strong>
+          <ul>
+            {skipped.map((rule) => (
+              <li key={rule.id}>
+                {rule.name}: {rule.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {!!d.queue.length && (
         <div className="banner warn">
           <button onClick={() => d.setAsking(true)}>
@@ -81,7 +87,7 @@ export function FirewallPage({ d }: { d: Dashboard }) {
                 .filter(Boolean)
                 .join(' · ');
               return (
-                <tr key={r.id}>
+                <tr key={r.id} className={expired(r) ? 'expired' : undefined}>
                   <td>
                     <Switch
                       label={r.name}
@@ -96,7 +102,12 @@ export function FirewallPage({ d }: { d: Dashboard }) {
                     />
                   </td>
                   <td title={r.notes ?? undefined}>
-                    {r.name}
+                    {r.name}{' '}
+                    {expired(r) && (
+                      <span className="pill warn" title={'Since ' + absolute(r.expiresAtMs!)}>
+                        Expired
+                      </span>
+                    )}
                     <small>{absolute(r.createdAtMs)}</small>
                   </td>
                   <td>

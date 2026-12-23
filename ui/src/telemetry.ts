@@ -8,7 +8,6 @@ import type {
   TimeRange,
 } from './types/ipc';
 
-export const alertLimit = 200;
 const liveSamples = 900;
 export type LiveEvent =
   | { type: 'tick'; value: ThroughputSample }
@@ -58,11 +57,15 @@ function tick(overview: OverviewSnapshot, sample: ThroughputSample, range: TimeR
   const { series } = overview;
   const last = series.at(-1);
   if (last && sample.timestampMs < last.timestampMs) return overview;
+  const repeated = last?.timestampMs === sample.timestampMs;
+  // A sample counts the blocks of its own interval only.
+  // shortcut: what a slow snapshot already contains counts twice until the next refresh, needs the snapshot's time to avoid
+  const blocked = repeated ? 0 : sample.blockedCount;
   // Longer ranges contain rollups. Update their live endpoint without filling
   // the chart with one-second points between historical buckets.
   const rolledUp =
     range !== '15m' && series.length > 2 && series[1].timestampMs - series[0].timestampMs > 2000;
-  const replace = last?.timestampMs === sample.timestampMs || rolledUp;
+  const replace = repeated || rolledUp;
   const cutoff = sample.timestampMs - durations[range];
   const end = replace ? series.length - 1 : series.length;
   // Keep the backend's resolution if it supplied a larger historical window.
@@ -70,15 +73,14 @@ function tick(overview: OverviewSnapshot, sample: ThroughputSample, range: TimeR
   let start = Math.max(0, end + 1 - capacity);
   while (start < end && series[start].timestampMs < cutoff) start++;
   const next = series.slice(start, end);
-  next.push(sample);
+  next.push(last && rolledUp ? { ...sample, blockedCount: last.blockedCount + blocked } : sample);
   return {
     ...overview,
     series: next,
     activeConnections: sample.activeConnections,
     currentUploadBps: sample.uploadBps,
     currentDownloadBps: sample.downloadBps,
-    // The tick's blocked count covers the live 15-minute window only.
-    blockedConnections: range === '15m' ? sample.blockedCount : overview.blockedConnections,
+    blockedConnections: overview.blockedConnections + blocked,
   };
 }
 
@@ -122,7 +124,7 @@ export function applyChanges<T extends LiveData>(
       if (!alert.acknowledged) unread++;
       byId.set(alert.id, alert);
     }
-    alerts = [...byId.values()].sort((a, b) => b.timestampMs - a.timestampMs).slice(0, alertLimit);
+    alerts = [...byId.values()].sort((a, b) => b.timestampMs - a.timestampMs);
     overview = { ...overview, unreadAnomalies: Math.max(0, unread) };
   }
   if (overview === data.overview && rows === data.rows && alerts === data.alerts) return data;
