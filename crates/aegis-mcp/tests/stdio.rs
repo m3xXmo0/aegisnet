@@ -582,6 +582,43 @@ fn geo_breakdown_should_group_by_country_and_asn() {
 }
 
 #[test]
+fn geo_breakdown_should_add_up_to_the_same_bytes_as_the_top_apps() {
+    let db = temp_dir("geo_consistency").join("aegisnet.db");
+    let store = populate(&db);
+    let mut tunnel = connection("tunnel", CURL, "192.0.2.1", 1_000_000, 2_000_000);
+    tunnel.geo = geo("DE", 64500, "Example AG");
+    tunnel.last_seen_ms -= 3 * DAY_MS;
+    let mut tunnel_now = tunnel.clone();
+    tunnel_now.last_seen_ms = now_ms();
+    tunnel_now.bytes_sent += 11;
+    tunnel_now.bytes_received += 22;
+    store
+        .upsert_connections_batch(&[tunnel, tunnel_now])
+        .unwrap();
+
+    let totals = |tool: &str, rows: &str, range: &str| {
+        let result = call(&db, tool, json!({ "range": range }));
+        let sum = |field: &str| -> u64 {
+            let rows = result[rows].as_array().unwrap();
+            rows.iter().map(|row| row[field].as_u64().unwrap()).sum()
+        };
+        (sum("bytesSent"), sum("bytesReceived"))
+    };
+    for range in ["15m", "1h", "24h", "7d", "30d", "all"] {
+        assert_eq!(
+            totals("get_geo_breakdown", "networks", range),
+            totals("get_top_bandwidth_apps", "apps", range),
+            "{range}"
+        );
+    }
+    assert_eq!(
+        totals("get_geo_breakdown", "networks", "24h"),
+        (5_311, 9_332),
+        "traffic of the days before is not part of the last 24 hours"
+    );
+}
+
+#[test]
 fn anomalies_should_be_filtered_and_limited_newest_first() {
     let db = populated("anomalies");
     let all = call(&db, "list_anomalies", json!({}));
@@ -598,6 +635,42 @@ fn anomalies_should_be_filtered_and_limited_newest_first() {
     let latest = call(&db, "list_anomalies", json!({ "limit": 1 }));
     assert_eq!(pluck(&latest["anomalies"], "id"), ["new"]);
     assert_eq!(latest["truncated"], true);
+}
+
+#[test]
+fn offset_should_reach_every_row_behind_a_truncated_result() {
+    let db = populated("offset");
+    for (tool, key, mut arguments, expected) in [
+        (
+            "query_connections",
+            "connections",
+            json!({ "range": "all" }),
+            5,
+        ),
+        ("list_anomalies", "anomalies", json!({}), 3),
+        (
+            "list_anomalies",
+            "anomalies",
+            json!({ "unacknowledged_only": true }),
+            2,
+        ),
+    ] {
+        arguments["limit"] = json!(1);
+        let mut ids = Vec::new();
+        loop {
+            // Floats without a fraction are integers in JSON Schema.
+            arguments["offset"] = json!(ids.len() as f64);
+            let result = call(&db, tool, arguments.clone());
+            ids.extend(pluck(&result[key], "id").into_iter().map(str::to_owned));
+            if result["truncated"] == false {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), expected, "{tool}");
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), expected, "{tool} repeated a row");
+    }
 }
 
 #[test]
@@ -669,6 +742,12 @@ fn invalid_arguments_should_come_back_as_tool_errors_the_model_can_fix() {
             "list_anomalies",
             json!({ "limit": -1 }),
             "between 1 and 500",
+        ),
+        ("list_anomalies", json!({ "offset": -1 }), "offset must be"),
+        (
+            "query_connections",
+            json!({ "offset": 0.5 }),
+            "offset must be",
         ),
         ("explain_host", json!({}), "host_or_ip"),
         ("explain_host", json!({ "host_or_ip": " " }), "host_or_ip"),

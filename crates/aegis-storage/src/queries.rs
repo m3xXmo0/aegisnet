@@ -10,7 +10,7 @@ use anyhow::Result;
 use rusqlite::{params, params_from_iter, types::Value, Row};
 use serde::Serialize;
 
-use crate::rules::{anomaly_from_row, app_status};
+use crate::rules::{anomaly_from_row, app_firewall_status};
 use crate::{
     bucket_start, count, cutoff_ms, enum_from_row, enum_to_text, from_db, now_ms, AegisStore,
     DAY_MS, HOUR_MS, LOCAL_COUNTRY_CODE, MINUTE_MS,
@@ -18,10 +18,10 @@ use crate::{
 
 const CHART_POINTS: i64 = 240;
 const DEFAULT_PAGE: u32 = 200;
-const MAX_PAGE: u32 = 5_000;
 const TOP_N: usize = 5;
 
-/// Traffic and distinct apps per country and network owner.
+/// Traffic and distinct apps per country and network owner. The counts are of connections opened
+/// within the queried window.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeoBreakdownRow {
@@ -70,6 +70,9 @@ pub struct HostReport {
 impl AegisStore {
     /// Connections seen in the requested window, most recent first.
     ///
+    /// Returns fewer rows than `limit` only at the end of the list, so `offset` can step through
+    /// all of it.
+    ///
     /// `exe_path` also accepts a bare program name such as `chrome.exe`.
     pub fn query_connections(&self, query: &ConnectionQuery) -> Result<Vec<ConnectionRecord>> {
         let mut conditions = vec!["last_seen_ms >= ?".to_owned()];
@@ -113,11 +116,11 @@ impl AegisStore {
         } else {
             "connections"
         };
-        values.push(i64::from(query.limit.unwrap_or(DEFAULT_PAGE).min(MAX_PAGE)).into());
+        values.push(i64::from(query.limit.unwrap_or(DEFAULT_PAGE)).into());
         values.push(i64::from(query.offset.unwrap_or(0)).into());
 
         let sql = format!(
-            "SELECT * FROM {source} WHERE {} ORDER BY last_seen_ms DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM {source} WHERE {} ORDER BY last_seen_ms DESC, id LIMIT ? OFFSET ?",
             conditions.join(" AND ")
         );
         let conn = self.conn();
@@ -127,9 +130,12 @@ impl AegisStore {
     }
 
     /// Per-app totals, busiest first. Live speeds are zero here; the caller overlays them.
+    ///
+    /// The firewall status reflects saved rules and settings. A caller that knows of session rules
+    /// overlays it with [`app_firewall_status`].
     pub fn query_app_summaries(&self, range: TimeRange) -> Result<Vec<AppTrafficSummary>> {
         let rules = self.list_rules()?;
-        let default_action = self.load_settings()?.default_outbound_action;
+        let settings = self.load_settings()?;
         let (table, from) = rollup_source(range);
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!(
@@ -151,7 +157,7 @@ impl AegisStore {
         let summaries = stmt.query_map(params![from, LOCAL_COUNTRY_CODE], |row| {
             let exe_path: String = row.get(0)?;
             Ok(AppTrafficSummary {
-                firewall_status: app_status(&rules, &exe_path, default_action),
+                firewall_status: app_firewall_status(&exe_path, &settings, &rules, &[]),
                 exe_path,
                 name: row.get(1)?,
                 publisher: row.get(2)?,
@@ -249,13 +255,13 @@ impl AegisStore {
     /// Chart points, averaged down to at most about [`CHART_POINTS`].
     pub fn query_throughput_series(&self, range: TimeRange) -> Result<Vec<ThroughputSample>> {
         let raw = matches!(range, TimeRange::Last15Min | TimeRange::Last1Hour);
-        let (table, time, sent, received, samples, width) = if raw {
+        let (table, time, sent, received, duration_ms, width) = if raw {
             (
                 "throughput_samples",
                 "timestamp_ms",
                 "upload_bps",
                 "download_bps",
-                "1",
+                "1000",
                 1_000,
             )
         } else {
@@ -264,7 +270,7 @@ impl AegisStore {
                 "bucket_start_ms",
                 "bytes_sent",
                 "bytes_received",
-                "sample_count",
+                "duration_ms",
                 MINUTE_MS,
             )
         };
@@ -281,8 +287,9 @@ impl AegisStore {
         let step = ((now_ms() - from) / CHART_POINTS).max(width);
         let step = (step + width - 1) / width * width;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {time} - {time} % ?2, SUM({sent}) / SUM({samples}),
-                    SUM({received}) / SUM({samples}), MAX(active_connections), SUM(blocked_count)
+            "SELECT {time} - {time} % ?2, SUM({sent}) * 1000 / SUM({duration_ms}),
+                    SUM({received}) * 1000 / SUM({duration_ms}), MAX(active_connections),
+                    SUM(blocked_count)
              FROM {table} WHERE {time} >= ?1 GROUP BY 1 ORDER BY 1"
         ))?;
         let points = stmt.query_map([from, step], |row| {
@@ -308,7 +315,6 @@ impl AegisStore {
 
         let (table, from) = rollup_source(range);
         let conn = self.conn();
-        // Sampled once per second, so summed rates are byte totals.
         let (sent, received) = conn.query_row(
             "SELECT COALESCE(SUM(bytes_sent), 0), COALESCE(SUM(bytes_received), 0)
              FROM throughput_minutely WHERE bucket_start_ms >= ?1",
@@ -350,16 +356,21 @@ impl AegisStore {
         })
     }
 
-    /// Traffic grouped by country and autonomous system, busiest first.
+    /// Traffic grouped by country and autonomous system, busiest first. Adds up to the same bytes as
+    /// [`Self::query_app_summaries`].
     pub fn query_geo_breakdown(&self, range: TimeRange) -> Result<Vec<GeoBreakdownRow>> {
+        let (table, from) = rollup_source(range);
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT country_code, MAX(country_name), asn, org, SUM(bytes_sent),
-                    SUM(bytes_received), COUNT(*), SUM(action = 'block'), COUNT(DISTINCT exe_path)
-             FROM connections WHERE last_seen_ms >= ?1 GROUP BY country_code, asn, org
-             ORDER BY SUM(bytes_sent + bytes_received) DESC, COUNT(*) DESC",
-        )?;
-        let rows = stmt.query_map([cutoff_ms(range)], |row| {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT NULLIF(r.country_code, ''),
+                    (SELECT MAX(country_name) FROM geo_places g
+                     WHERE g.country_code = r.country_code),
+                    NULLIF(r.asn, 0), NULLIF(r.org, ''), SUM(r.bytes_sent), SUM(r.bytes_received),
+                    SUM(r.connection_count), SUM(r.blocked_count), COUNT(DISTINCT r.exe_path)
+             FROM {table} r WHERE r.bucket_start_ms >= ?1 GROUP BY r.country_code, r.asn, r.org
+             ORDER BY SUM(r.bytes_sent + r.bytes_received) DESC, SUM(r.connection_count) DESC"
+        ))?;
+        let rows = stmt.query_map([from], |row| {
             Ok(GeoBreakdownRow {
                 country_code: row.get(0)?,
                 country_name: row.get(1)?,

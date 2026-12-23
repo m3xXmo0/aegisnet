@@ -90,6 +90,7 @@ const TOOLS: [Tool; 7] = [
                     "description": "Firewall decision applied to the connection.",
                 },
                 "limit": limit_schema(DEFAULT_ROWS),
+                "offset": offset_schema(),
             })
         },
         required: &[],
@@ -97,8 +98,9 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         name: "get_geo_breakdown",
-        description: "Traffic, connection counts, blocked connections and number of distinct apps \
-            grouped by country and network owner (ASN), busiest first.",
+        description: "Traffic, newly opened and blocked connections and number of distinct apps \
+            within the range, grouped by country and network owner (ASN), busiest first. Adds up \
+            to the same bytes as get_top_bandwidth_apps.",
         arguments: || json!({ "range": range_schema() }),
         required: &[],
         run: get_geo_breakdown,
@@ -111,6 +113,7 @@ const TOOLS: [Tool; 7] = [
         arguments: || {
             json!({
                 "limit": limit_schema(DEFAULT_ROWS),
+                "offset": offset_schema(),
                 "unacknowledged_only": {
                     "type": "boolean",
                     "description": "Only alerts the user has not acknowledged. Defaults to false.",
@@ -258,6 +261,8 @@ struct ConnectionArgs {
     action: Option<RuleAction>,
     #[serde(default, deserialize_with = "row_limit")]
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "row_offset")]
+    offset: Option<u32>,
 }
 
 fn query_connections(store: &AegisStore, arguments: Value) -> Result<Value> {
@@ -272,7 +277,7 @@ fn query_connections(store: &AegisStore, arguments: Value) -> Result<Value> {
         action: args.action,
         active_only: None,
         limit: Some(one_more_than(limit)),
-        offset: None,
+        offset: args.offset,
     })?;
     Ok(with_range(page("connections", connections, limit), range))
 }
@@ -289,6 +294,8 @@ fn get_geo_breakdown(store: &AegisStore, arguments: Value) -> Result<Value> {
 struct AnomalyArgs {
     #[serde(default, deserialize_with = "row_limit")]
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "row_offset")]
+    offset: Option<u32>,
     unacknowledged_only: Option<bool>,
 }
 
@@ -296,7 +303,8 @@ fn list_anomalies(store: &AegisStore, arguments: Value) -> Result<Value> {
     let args: AnomalyArgs = serde_json::from_value(arguments)?;
     let limit = args.limit.unwrap_or(DEFAULT_ROWS);
     let unacknowledged_only = args.unacknowledged_only.unwrap_or(false);
-    let anomalies = store.list_anomalies(one_more_than(limit), unacknowledged_only)?;
+    let offset = args.offset.unwrap_or(0);
+    let anomalies = store.query_anomalies(one_more_than(limit), offset, unacknowledged_only)?;
     Ok(page("anomalies", anomalies, limit))
 }
 
@@ -348,15 +356,39 @@ fn limit_schema(default: usize) -> Value {
     })
 }
 
-/// JSON Schema counts `10.0` as an integer, so clients may send it that way.
+fn offset_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": u32::MAX,
+        "description": "Number of rows to skip, for reading on after a truncated result. \
+            Defaults to 0.",
+    })
+}
+
 fn row_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    let limit = whole_number(deserializer, "limit", 1, MAX_ROWS as u32)?;
+    Ok(limit.map(|limit| limit as usize))
+}
+
+fn row_offset<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    whole_number(deserializer, "offset", 0, u32::MAX)
+}
+
+/// JSON Schema counts `10.0` as an integer, so clients may send it that way.
+fn whole_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    name: &str,
+    min: u32,
+    max: u32,
+) -> Result<Option<u32>, D::Error> {
     match Option::<f64>::deserialize(deserializer)? {
         None => Ok(None),
-        Some(limit) if limit.fract() == 0.0 && (1.0..=MAX_ROWS as f64).contains(&limit) => {
-            Ok(Some(limit as usize))
+        Some(n) if n.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(&n) => {
+            Ok(Some(n as u32))
         }
-        Some(limit) => Err(D::Error::custom(format!(
-            "limit must be an integer between 1 and {MAX_ROWS}, got {limit}"
+        Some(n) => Err(D::Error::custom(format!(
+            "{name} must be an integer between {min} and {max}, got {n}"
         ))),
     }
 }

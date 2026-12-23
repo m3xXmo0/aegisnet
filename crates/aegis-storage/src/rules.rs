@@ -1,6 +1,8 @@
 //! Persistence for firewall rules, anomaly alerts, and settings.
 
-use aegis_types::{AegisSettings, AnomalyAlert, FirewallRule, FirewallRuleTarget, RuleAction};
+use aegis_types::{
+    AegisSettings, AnomalyAlert, Direction, FirewallRule, FirewallRuleTarget, RuleAction,
+};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -88,12 +90,27 @@ impl AegisStore {
         limit: u32,
         unacknowledged_only: bool,
     ) -> Result<Vec<AnomalyAlert>> {
+        self.query_anomalies(limit, 0, unacknowledged_only)
+    }
+
+    /// Like [`Self::list_anomalies`], from the `offset`th alert on.
+    pub fn query_anomalies(
+        &self,
+        limit: u32,
+        offset: u32,
+        unacknowledged_only: bool,
+    ) -> Result<Vec<AnomalyAlert>> {
+        let filter = if unacknowledged_only {
+            "WHERE acknowledged = 0"
+        } else {
+            ""
+        };
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT * FROM anomaly_alerts WHERE acknowledged = 0 OR ?2 = 0
-             ORDER BY timestamp_ms DESC LIMIT ?1",
-        )?;
-        let alerts = stmt.query_map(params![limit, unacknowledged_only], anomaly_from_row)?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT * FROM anomaly_alerts {filter}
+             ORDER BY timestamp_ms DESC, id LIMIT ?1 OFFSET ?2"
+        ))?;
+        let alerts = stmt.query_map([limit, offset], anomaly_from_row)?;
         Ok(alerts.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -128,16 +145,27 @@ impl AegisStore {
     }
 }
 
-/// Action that applies to an app as a whole: its strongest rule without a narrower condition.
-pub(crate) fn app_status(
-    rules: &[FirewallRule],
+/// What the firewall does with an app's outbound traffic as a whole: the action of its strongest
+/// rule without a narrower condition, or the default action.
+///
+/// Rules for inbound traffic only say nothing about that. While the firewall is switched off,
+/// everything is allowed. The precedence is that of `aegis-firewall`: at equal priority saved
+/// rules beat session rules, block beats allow, and ask ranks last.
+pub fn app_firewall_status(
     exe_path: &str,
-    default_action: RuleAction,
+    settings: &AegisSettings,
+    saved_rules: &[FirewallRule],
+    session_rules: &[FirewallRule],
 ) -> RuleAction {
+    if !settings.firewall_enabled {
+        return RuleAction::Allow;
+    }
     let now = now_ms();
-    rules
-        .iter()
-        .filter(|rule| {
+    let saved = saved_rules.iter().map(|rule| (rule, true));
+    let session = session_rules.iter().map(|rule| (rule, false));
+    saved
+        .chain(session)
+        .filter(|(rule, _)| {
             let t = &rule.target;
             rule.enabled
                 && rule.expires_at_ms.is_none_or(|expiry| expiry > now)
@@ -149,9 +177,18 @@ pub(crate) fn app_status(
                 && t.domain.is_none()
                 && t.remote_port.is_none()
                 && t.protocol.is_none()
+                && t.direction != Some(Direction::Inbound)
         })
-        .max_by_key(|rule| (rule.priority, rule.action == RuleAction::Block))
-        .map_or(default_action, |rule| rule.action)
+        .max_by_key(|(rule, saved)| {
+            let action = rule.action;
+            (
+                rule.priority,
+                action != RuleAction::Ask,
+                *saved,
+                action == RuleAction::Block,
+            )
+        })
+        .map_or(settings.default_outbound_action, |(rule, _)| rule.action)
 }
 
 fn rule_from_row(row: &Row) -> rusqlite::Result<FirewallRule> {
