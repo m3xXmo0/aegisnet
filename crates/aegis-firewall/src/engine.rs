@@ -87,6 +87,37 @@ struct State {
     skipped: BTreeSet<String>,
 }
 
+impl State {
+    /// The verdict and the index of the deciding rule.
+    fn decide(&self, conn: &ConnectionRecord, now: i64) -> (Verdict, Option<usize>) {
+        let rules = &self.policy.rules;
+        let rule = if self.policy.enabled {
+            evaluate(rules, &conn.into(), &self.dns, now)
+        } else {
+            None
+        };
+        let asks = self.policy.enabled
+            && self.ask_enabled
+            && conn.direction == Direction::Outbound
+            && !is_own_machine(&conn.remote_ip);
+        let action = match rule {
+            Some(index) => rules[index].rule.action,
+            None if asks => RuleAction::Ask,
+            None => RuleAction::Allow,
+        };
+        let rule_id = rule.map(|index| rules[index].rule.id.clone());
+        (Verdict { action, rule_id }, rule)
+    }
+}
+
+/// Loopback traffic, or a bound UDP socket without a peer: nothing to ask the user about.
+fn is_own_machine(ip: &str) -> bool {
+    ip.parse::<IpAddr>().is_ok_and(|ip| {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || ip.is_unspecified()
+    })
+}
+
 /// User-mode WFP firewall. Dropping it ends enforcement and removes all of its filters.
 ///
 /// Calls block on the Windows filter engine for a few milliseconds; from async code use
@@ -281,40 +312,20 @@ impl AegisFirewall {
     /// blocked", see [`Self::enforcement_status`].
     pub fn observe_connection(&self, conn: &ConnectionRecord) -> Verdict {
         let mut state = self.lock();
-        let State {
-            policy,
-            dns,
-            queue,
-            ask_enabled,
-            ..
-        } = &mut *state;
         let now = now_ms();
-        let allow = Verdict {
-            action: RuleAction::Allow,
-            rule_id: None,
-        };
-        if !policy.enabled {
-            return allow;
+        let (verdict, rule) = state.decide(conn, now);
+        if let Some(index) = rule {
+            state.policy.rules[index].rule.hit_count += 1;
         }
-        let verdict = match evaluate(&policy.rules, &conn.into(), dns, now) {
-            Some(index) => {
-                let rule = &mut policy.rules[index].rule;
-                rule.hit_count += 1;
-                Verdict {
-                    action: rule.action,
-                    rule_id: Some(rule.id.clone()),
-                }
-            }
-            None if *ask_enabled && conn.direction == Direction::Outbound => Verdict {
-                action: RuleAction::Ask,
-                rule_id: None,
-            },
-            None => allow,
-        };
         if verdict.action == RuleAction::Ask {
-            queue.enqueue(conn, now);
+            state.queue.enqueue(conn, now);
         }
         verdict
+    }
+
+    /// What the current policy says about a connection, without counting a hit or asking.
+    pub fn verdict(&self, conn: &ConnectionRecord) -> Verdict {
+        self.lock().decide(conn, now_ms()).0
     }
 
     /// Feeds a DNS answer from the telemetry engine; extends the filters of rules for `domain`.

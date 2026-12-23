@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::anomaly::AnomalyEngine;
 use crate::collector::{CaptureEvent, EtwSession};
-use crate::dns::IpToDomainCache;
+use crate::dns::{DnsAnswer, IpToDomainCache};
 use crate::flow_table::FlowTable;
 use crate::geoip::GeoResolver;
 use crate::process::ProcessResolver;
@@ -36,9 +36,12 @@ pub struct WindowsTelemetryEngine {
     workers: Mutex<Option<Workers>>,
 }
 
+type DnsListener = Box<dyn Fn(&DnsAnswer) + Send + Sync>;
+
 struct Shared {
     flows: Mutex<FlowTable>,
     dns: IpToDomainCache,
+    dns_listener: RwLock<Option<DnsListener>>,
     processes: ProcessResolver,
     geo: GeoResolver,
     anomalies: Mutex<AnomalyEngine>,
@@ -55,6 +58,7 @@ impl WindowsTelemetryEngine {
             shared: Arc::new(Shared {
                 flows: Mutex::default(),
                 dns: IpToDomainCache::default(),
+                dns_listener: RwLock::default(),
                 processes: ProcessResolver::default(),
                 geo: GeoResolver::new(settings.geoip_db_path.as_deref()),
                 anomalies: Mutex::new(AnomalyEngine::new(settings, baseline)),
@@ -70,6 +74,14 @@ impl WindowsTelemetryEngine {
     /// Stops port alerts for one executable and remote port.
     pub fn allow_port(&self, exe_path: &str, port: u16) {
         lock(&self.shared.anomalies).allow_port(exe_path, port);
+    }
+
+    /// Hands every captured DNS answer to `listener`, replacing the previous one.
+    ///
+    /// It runs on the capture thread so that domain rules learn an address with the least
+    /// possible delay. While it runs no other event is processed, so it must be quick.
+    pub fn on_dns_answer(&self, listener: impl Fn(&DnsAnswer) + Send + Sync + 'static) {
+        *write(&self.shared.dns_listener) = Some(Box::new(listener));
     }
 }
 
@@ -206,7 +218,12 @@ impl Shared {
                 let event = raw.orient(&read(&self.own_addresses));
                 lock(&self.flows).apply(&event, now_ms());
             }
-            CaptureEvent::Dns(answer) => self.dns.record(&answer),
+            CaptureEvent::Dns(answer) => {
+                if let Some(listener) = &*read(&self.dns_listener) {
+                    listener(&answer);
+                }
+                self.dns.record(&answer);
+            }
         }
     }
 
@@ -333,7 +350,6 @@ mod tests {
 
     use super::*;
     use crate::collector::RawNetEvent;
-    use crate::dns::DnsAnswer;
     use crate::flow_table::NetEventKind;
 
     fn engine() -> WindowsTelemetryEngine {
@@ -442,6 +458,25 @@ mod tests {
         );
         assert_eq!(alerts[0].domain.as_deref(), Some("a.test"));
         assert!(engine.drain_alerts().is_empty());
+    }
+
+    #[test]
+    fn dns_answers_reach_the_listener() {
+        let engine = engine();
+        let (sender, received) = std::sync::mpsc::channel();
+        engine.on_dns_answer(move |answer| sender.send(answer.clone()).unwrap());
+        let answer = DnsAnswer {
+            domain: "a.test".to_owned(),
+            addresses: vec!["203.0.113.7".parse().unwrap()],
+        };
+        engine
+            .shared
+            .on_capture(CaptureEvent::Dns(answer.clone()));
+        assert_eq!(received.try_recv(), Ok(answer.clone()));
+        assert_eq!(
+            engine.shared.dns.lookup(answer.addresses[0]).as_deref(),
+            Some("a.test")
+        );
     }
 
     #[test]

@@ -472,6 +472,11 @@ fn no_prompt_without_need() {
     let verdict = firewall.observe_connection(&inbound);
     assert_eq!(verdict.action, RuleAction::Allow);
 
+    for own in ["127.0.0.1", "::1", "0.0.0.0", "::ffff:127.0.0.1"] {
+        let verdict = firewall.observe_connection(&connection(own, None));
+        assert_eq!(verdict.action, RuleAction::Allow, "{own}");
+    }
+
     let mut unidentified = conn.clone();
     unidentified.process.exe_path.clear();
     firewall.observe_connection(&unidentified);
@@ -488,6 +493,24 @@ fn no_prompt_without_need() {
     let verdict = firewall.observe_connection(&conn);
     assert_eq!(verdict.action, RuleAction::Allow);
     assert!(firewall.pending_prompts().is_empty());
+}
+
+#[test]
+fn verdict_follows_the_policy_without_side_effects() {
+    let (firewall, _) = start();
+    let conn = connection("1.1.1.1", None);
+    assert_eq!(firewall.verdict(&conn).action, RuleAction::Ask);
+    assert!(firewall.pending_prompts().is_empty());
+
+    let rule = firewall
+        .add_rule(request(RuleAction::Block, app()))
+        .unwrap();
+    let verdict = firewall.verdict(&conn);
+    assert_eq!(
+        (verdict.action, verdict.rule_id),
+        (RuleAction::Block, Some(rule.id))
+    );
+    assert_eq!(firewall.list_rules()[0].hit_count, 0);
 }
 
 #[test]
