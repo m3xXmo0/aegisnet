@@ -9,8 +9,8 @@ export function App() {
           <strong style={{ fontSize: 16, letterSpacing: '-0.02em' }}>AegisNet</strong>
         </div>
         <p style={{ color: 'var(--text-secondary)', fontSize: 12, margin: 0 }}>
-          Scaffold ready — run Codex against <code>TASK_CODEX_UI.md</code> to build the full
-          analytics dashboard.
+          Scaffold ready — run Codex against <code>TASK_CODEX_UI.md</code> to build the full analytics
+          dashboard.
         </p>
       </aside>
       <main className="aegis-main">
