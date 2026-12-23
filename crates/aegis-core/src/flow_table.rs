@@ -95,6 +95,16 @@ struct Flow {
     domain: Option<String>,
 }
 
+/// One sampling interval with its exact byte counts, of which the rates are only the average.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntervalSample {
+    pub throughput: ThroughputSample,
+    /// Length of the interval, which ends at `throughput.timestamp_ms`.
+    pub interval: Duration,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
 /// Tracks flows from ETW events and socket snapshots.
 #[derive(Debug, Default)]
 pub struct FlowTable {
@@ -177,7 +187,7 @@ impl FlowTable {
     /// Ends the current interval: updates all rates, ages flows and returns the global sample.
     ///
     /// Loopback traffic never touches the network and is left out of the sample.
-    pub fn tick(&mut self, now_ms: i64, elapsed: Duration) -> ThroughputSample {
+    pub fn tick(&mut self, now_ms: i64, elapsed: Duration) -> IntervalSample {
         let per_second = |bytes: u64| (bytes as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
         let mut active_connections = 0;
         for flow in self.flows.values_mut().chain(&mut self.replaced) {
@@ -197,13 +207,20 @@ impl FlowTable {
         self.flows.retain(|_, flow| !flow.expired(now_ms));
         self.replaced.retain(|flow| !flow.expired(now_ms));
 
-        ThroughputSample {
-            timestamp_ms: now_ms,
-            upload_bps: per_second(std::mem::take(&mut self.tick_sent)),
-            download_bps: per_second(std::mem::take(&mut self.tick_received)),
-            active_connections,
-            // The firewall owns this number.
-            blocked_count: 0,
+        let bytes_sent = std::mem::take(&mut self.tick_sent);
+        let bytes_received = std::mem::take(&mut self.tick_received);
+        IntervalSample {
+            throughput: ThroughputSample {
+                timestamp_ms: now_ms,
+                upload_bps: per_second(bytes_sent),
+                download_bps: per_second(bytes_received),
+                active_connections,
+                // The firewall owns this number.
+                blocked_count: 0,
+            },
+            interval: elapsed,
+            bytes_sent,
+            bytes_received,
         }
     }
 
@@ -482,7 +499,7 @@ mod tests {
             &event(NetEventKind::Send, key(Protocol::Tcp, "203.0.113.8:443"), 1),
             0,
         );
-        assert_eq!(table.tick(1_000, SECOND).active_connections, 3);
+        assert_eq!(table.tick(1_000, SECOND).throughput.active_connections, 3);
     }
 
     #[test]
@@ -492,14 +509,28 @@ mod tests {
         table.apply(&event(NetEventKind::Receive, tcp(), 8_000), 0);
 
         // The interval was two seconds long, so rates are half the byte counts.
-        let sample = table.tick(2_000, 2 * SECOND);
+        let sample = table.tick(2_000, 2 * SECOND).throughput;
         assert_eq!((sample.upload_bps, sample.download_bps), (500, 4_000));
         let flow = &records(&mut table)[0];
         assert_eq!((flow.upload_bps, flow.download_bps), (500, 4_000));
 
-        let sample = table.tick(3_000, SECOND);
+        let sample = table.tick(3_000, SECOND).throughput;
         assert_eq!((sample.upload_bps, sample.download_bps), (0, 0));
         assert_eq!(table.records()[0].bytes_received, 8_000);
+    }
+
+    #[test]
+    fn tick_reports_the_exact_bytes_that_rates_round_away() {
+        let mut table = FlowTable::default();
+        table.apply(&event(NetEventKind::Send, tcp(), 1_001), 0);
+        table.apply(&event(NetEventKind::Receive, tcp(), 7), 0);
+        let sample = table.tick(2_000, 2 * SECOND);
+        assert_eq!((sample.bytes_sent, sample.bytes_received), (1_001, 7));
+        assert_eq!(sample.interval, 2 * SECOND);
+        assert_eq!(sample.throughput.upload_bps, 500);
+
+        let sample = table.tick(3_000, SECOND);
+        assert_eq!((sample.bytes_sent, sample.bytes_received), (0, 0));
     }
 
     #[test]
@@ -507,7 +538,7 @@ mod tests {
         let mut table = FlowTable::default();
         let loopback = key(Protocol::Tcp, "127.0.0.1:8080");
         table.apply(&event(NetEventKind::Send, loopback, 1_000), 0);
-        assert_eq!(table.tick(1_000, SECOND).upload_bps, 0);
+        assert_eq!(table.tick(1_000, SECOND).throughput.upload_bps, 0);
         assert_eq!(records(&mut table)[0].upload_bps, 1_000);
         assert!(table.drain_uploads().is_empty());
     }
@@ -521,7 +552,7 @@ mod tests {
             10,
         );
         assert!(!records(&mut table)[0].is_active);
-        assert_eq!(table.tick(1_000, SECOND).active_connections, 0);
+        assert_eq!(table.tick(1_000, SECOND).throughput.active_connections, 0);
     }
 
     #[test]
@@ -556,8 +587,20 @@ mod tests {
         let mut table = FlowTable::default();
         let udp = key(Protocol::Udp, "203.0.113.7:443");
         table.apply(&event(NetEventKind::Send, udp, 1), 0);
-        assert_eq!(table.tick(UDP_IDLE_MS, SECOND).active_connections, 1);
-        assert_eq!(table.tick(UDP_IDLE_MS + 1, SECOND).active_connections, 0);
+        assert_eq!(
+            table
+                .tick(UDP_IDLE_MS, SECOND)
+                .throughput
+                .active_connections,
+            1
+        );
+        assert_eq!(
+            table
+                .tick(UDP_IDLE_MS + 1, SECOND)
+                .throughput
+                .active_connections,
+            0
+        );
 
         let id = records(&mut table)[0].id.clone();
         table.apply(&event(NetEventKind::Send, udp, 1), 40_000);
@@ -574,11 +617,17 @@ mod tests {
         let mut table = FlowTable::default();
         table.sync([listed(tcp())], 0);
         table.sync([listed(tcp())], TCP_IDLE_MS + 1);
-        assert_eq!(table.tick(TCP_IDLE_MS + 1, SECOND).active_connections, 1);
+        assert_eq!(
+            table
+                .tick(TCP_IDLE_MS + 1, SECOND)
+                .throughput
+                .active_connections,
+            1
+        );
 
         let gone = TCP_IDLE_MS + VANISH_GRACE_MS + 2;
         table.sync([], gone);
-        assert_eq!(table.tick(gone, SECOND).active_connections, 0);
+        assert_eq!(table.tick(gone, SECOND).throughput.active_connections, 0);
         assert_eq!(records(&mut table).len(), 1);
     }
 
@@ -641,7 +690,7 @@ mod tests {
     fn udp_listeners_are_listed_but_are_not_connections() {
         let mut table = FlowTable::default();
         table.sync([listed(key(Protocol::Udp, "0.0.0.0:0"))], 0);
-        assert_eq!(table.tick(1_000, SECOND).active_connections, 0);
+        assert_eq!(table.tick(1_000, SECOND).throughput.active_connections, 0);
         assert_eq!(records(&mut table).len(), 1);
     }
 
@@ -683,7 +732,7 @@ mod tests {
             };
             table.apply(&event(NetEventKind::Receive, flood, 1), 0);
         }
-        let sample = table.tick(0, SECOND);
+        let sample = table.tick(0, SECOND).throughput;
         assert_eq!(sample.active_connections as usize, MAX_FLOWS);
         assert_eq!(sample.download_bps as usize, MAX_FLOWS + 5);
     }
