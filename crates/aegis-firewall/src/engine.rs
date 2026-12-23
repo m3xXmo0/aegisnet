@@ -12,10 +12,12 @@ use aegis_types::{
     CreateFirewallRuleRequest, Direction, FirewallRule, Protocol, RuleAction,
 };
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use tokio::sync::broadcast;
 
 const DEFAULT_PRIORITY: u16 = 100;
@@ -23,8 +25,11 @@ const DEFAULT_PRIORITY: u16 = 100;
 /// Where compiled filters go. WFP in production, a fake in tests.
 pub(crate) trait FilterBackend: Send {
     /// Atomically replaces the active filters with `desired`; on error the previous set stays.
-    /// Returns the ids of rules whose executable does not exist (yet).
-    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>, FirewallError>;
+    /// Returns the ids of rules that had to be left out.
+    fn sync(
+        &mut self,
+        desired: &[FilterSpec],
+    ) -> Result<BTreeMap<String, SkipReason>, FirewallError>;
 
     /// Connections the active filters have blocked since the previous call, with the device path
     /// of the program in `exe_path`.
@@ -54,15 +59,35 @@ pub struct FirewallConfig {
     rename_all_fields = "camelCase"
 )]
 pub enum EnforcementStatus {
-    /// Enforced through WFP, except for the listed rules: their executable does not exist or
-    /// their stored definition is invalid.
-    Active { skipped_rule_ids: Vec<String> },
+    /// Enforced through WFP, except for the listed rules.
+    Active { skipped_rules: Vec<SkippedRule> },
     /// Turned off by the user.
     Disabled,
     /// Dry run: restart as Administrator to enforce rules.
     NotElevated,
     /// Elevated, but WFP could not be used. [`AegisFirewall::maintain`] retries.
     Unavailable { reason: String },
+}
+
+/// A rule that is switched on but has no effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedRule {
+    pub rule_id: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SkipReason {
+    /// The stored definition does not pass validation.
+    Invalid { message: String },
+    /// Its end has passed. The rule stays listed until it is deleted.
+    Expired,
+    /// [`AegisFirewall::maintain`] applies the rule once the executable exists.
+    ExecutableNotFound,
+    /// Windows cannot identify the executable, e.g. for lack of access. Retried as well.
+    ExecutableUnavailable { message: String },
 }
 
 /// The policy's answer for one connection.
@@ -100,12 +125,14 @@ struct State {
     dns: DomainIndex,
     queue: AskQueue,
     backend: Option<Box<dyn FilterBackend>>,
+    /// Blocked connections collected from sessions that have ended since.
+    blocked: Vec<BlockedConnection>,
     /// Why the current policy is not enforced although it should be.
     problem: Option<String>,
     /// Stored rules that failed validation at startup.
-    invalid: Vec<String>,
-    /// Rules the backend could not apply.
-    skipped: BTreeSet<String>,
+    invalid: Vec<SkippedRule>,
+    /// Rules without effect as of the last sync.
+    skipped: BTreeMap<String, SkipReason>,
 }
 
 struct Decision {
@@ -154,16 +181,45 @@ impl State {
         } = self;
         queue.retain(|prompt| policy.decide(&prompt.into(), dns, now).ask);
     }
+
+    /// Ends the session, which removes its filters and, unlike deleting them, cannot fail.
+    fn close_backend(&mut self) {
+        if let Some(mut backend) = self.backend.take() {
+            self.blocked.extend(backend.drain_blocked());
+        }
+    }
+}
+
+/// A normalized domain and the addresses it resolved to.
+type DnsAnswer = (String, Vec<IpAddr>);
+
+/// What callers and the DNS worker have in common.
+struct Shared {
+    is_elevated: bool,
+    open_backend: OpenBackend,
+    state: Mutex<State>,
 }
 
 /// User-mode WFP firewall. Dropping it ends enforcement and removes all of its filters.
 ///
 /// Calls block on the Windows filter engine for a few milliseconds; from async code use
-/// `spawn_blocking`.
+/// `spawn_blocking`. Only [`Self::on_dns_resolved`] never waits.
 pub struct AegisFirewall {
-    is_elevated: bool,
-    open_backend: OpenBackend,
-    state: Mutex<State>,
+    shared: Arc<Shared>,
+    /// Like the worker, `None` only during `drop`.
+    dns_answers: Option<Sender<DnsAnswer>>,
+    dns_worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for AegisFirewall {
+    fn drop(&mut self) {
+        // Closing the channel ends the worker. It shares the WFP session, so without waiting for
+        // it the filters could outlive the firewall.
+        self.dns_answers = None;
+        if let Some(worker) = self.dns_worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -190,16 +246,20 @@ impl AegisFirewall {
         let mut invalid = Vec::new();
         let mut rules = Vec::new();
         for rule in config.rules {
-            let id = rule.id.clone();
+            let rule_id = rule.id.clone();
             match StoredRule::new(rule, false) {
                 Ok(rule) => rules.push(rule),
                 Err(error) => {
-                    tracing::error!(rule_id = %id, %error, "ignoring stored firewall rule");
-                    invalid.push(id);
+                    tracing::error!(%rule_id, %error, "ignoring stored firewall rule");
+                    let message = error.to_string();
+                    invalid.push(SkippedRule {
+                        rule_id,
+                        reason: SkipReason::Invalid { message },
+                    });
                 }
             }
         }
-        let firewall = Self {
+        let shared = Arc::new(Shared {
             is_elevated: config.is_elevated,
             open_backend,
             state: Mutex::new(State {
@@ -212,20 +272,35 @@ impl AegisFirewall {
                 dns: DomainIndex::default(),
                 queue: AskQueue::new(),
                 backend: None,
+                blocked: Vec::new(),
                 problem: None,
                 invalid,
-                skipped: BTreeSet::new(),
+                skipped: BTreeMap::new(),
             }),
-        };
+        });
         if !config.is_elevated {
             tracing::warn!("not elevated: firewall rules are evaluated but not enforced");
         }
-        if let Err(error) = firewall.sync(&mut firewall.lock(), now_ms()) {
+        if let Err(error) = shared.sync(&mut shared.lock(), now_ms()) {
             tracing::error!(%error, "applying the stored firewall rules failed");
         }
-        firewall
+        let (dns_answers, received) = channel();
+        let worker = Arc::clone(&shared);
+        Self {
+            shared,
+            dns_answers: Some(dns_answers),
+            dns_worker: Some(std::thread::spawn(move || {
+                worker.apply_dns_answers(&received)
+            })),
+        }
     }
 
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.shared.lock()
+    }
+}
+
+impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every update either completes or is rolled back, so a poisoned state is still valid.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -235,12 +310,12 @@ impl AegisFirewall {
     /// `problem`; rejected filters are an error and leave the previous filters active.
     fn sync(&self, state: &mut State, now: i64) -> Result<(), FirewallError> {
         state.problem = None;
+        state.dns.expire(now);
         if !self.is_elevated {
             return Ok(());
         }
         if !state.policy.enabled {
-            // Closing the session removes every filter and, unlike deleting them, cannot fail.
-            state.backend = None;
+            state.close_backend();
             state.skipped.clear();
             return Ok(());
         }
@@ -262,16 +337,19 @@ impl AegisFirewall {
                 },
             };
             match backend.sync(&desired) {
-                Ok(skipped) => {
+                Ok(mut skipped) => {
+                    let rules = state.policy.rules.iter();
+                    let expired = rules.filter(|r| r.rule.enabled && r.is_expired(now));
+                    skipped.extend(expired.map(|r| (r.rule.id.clone(), SkipReason::Expired)));
                     if skipped != state.skipped && !skipped.is_empty() {
-                        tracing::warn!(rules = ?skipped, "executables not found, rules inactive");
+                        tracing::warn!(rules = ?skipped, "firewall rules without effect");
                     }
                     state.skipped = skipped;
                     return Ok(());
                 }
                 Err(error) => {
                     if error.is_session_lost() {
-                        state.backend = None;
+                        state.close_backend();
                         if !reopened {
                             tracing::warn!(%error, "WFP session lost, reopening");
                             reopened = true;
@@ -285,6 +363,28 @@ impl AegisFirewall {
         }
     }
 
+    /// Records DNS answers and extends the filters of domain rules until the channel is closed.
+    fn apply_dns_answers(&self, answers: &Receiver<DnsAnswer>) {
+        while let Ok(answer) = answers.recv() {
+            let mut state = self.lock();
+            let now = now_ms();
+            let State { policy, dns, .. } = &mut *state;
+            let in_use = |name: &str| policy.rules.iter().any(|r| r.domain() == Some(name));
+            let mut outdated = false;
+            // Answers that arrived during the previous transaction share the next one.
+            for (domain, ips) in std::iter::once(answer).chain(answers.try_iter()) {
+                outdated |= dns.record(&domain, &ips, now, in_use) && in_use(&domain);
+            }
+            if outdated {
+                if let Err(error) = self.sync(&mut state, now) {
+                    tracing::error!(%error, "a DNS answer did not reach the domain rules");
+                }
+            }
+        }
+    }
+}
+
+impl AegisFirewall {
     /// Applies a policy change, undoing it if the filter engine rejects it.
     fn update<T>(
         &self,
@@ -295,7 +395,7 @@ impl AegisFirewall {
         let previous_problem = state.problem.clone();
         let now = now_ms();
         let result = change(&mut state.policy)?;
-        if let Err(error) = self.sync(state, now) {
+        if let Err(error) = self.shared.sync(state, now) {
             state.policy = previous;
             if state.backend.is_some() {
                 state.problem = previous_problem;
@@ -310,14 +410,17 @@ impl AegisFirewall {
         let state = self.lock();
         if !state.policy.enabled {
             EnforcementStatus::Disabled
-        } else if !self.is_elevated {
+        } else if !self.shared.is_elevated {
             EnforcementStatus::NotElevated
         } else if let Some(reason) = state.problem.clone() {
             EnforcementStatus::Unavailable { reason }
         } else {
-            let skipped = state.invalid.iter().chain(&state.skipped);
+            let skipped = state.skipped.iter().map(|(rule_id, reason)| SkippedRule {
+                rule_id: rule_id.clone(),
+                reason: reason.clone(),
+            });
             EnforcementStatus::Active {
-                skipped_rule_ids: skipped.cloned().collect(),
+                skipped_rules: state.invalid.iter().cloned().chain(skipped).collect(),
             }
         }
     }
@@ -335,9 +438,13 @@ impl AegisFirewall {
     /// Connections that AegisNet has blocked since the previous call, repeated attempts included.
     /// They never show up in telemetry, which only sees traffic that got through.
     pub fn drain_blocked(&self) -> Vec<BlockedConnection> {
-        let mut blocked = match &mut self.lock().backend {
-            Some(backend) => backend.drain_blocked(),
-            None => Vec::new(),
+        let mut blocked = {
+            let mut state = self.lock();
+            let mut blocked = std::mem::take(&mut state.blocked);
+            if let Some(backend) = &mut state.backend {
+                blocked.extend(backend.drain_blocked());
+            }
+            blocked
         };
         // The state is unlocked again, because this opens files.
         let mut paths = HashMap::new();
@@ -380,25 +487,33 @@ impl AegisFirewall {
         decision.verdict
     }
 
-    /// Feeds a DNS answer from the telemetry engine; extends the filters of rules for `domain`.
+    /// Feeds a DNS answer from the telemetry engine. A worker extends the filters of rules for
+    /// `domain` shortly after, so that event callbacks can call this without being held up. If
+    /// that fails, [`Self::enforcement_status`] tells and [`Self::maintain`] retries.
     ///
     /// WFP only sees addresses, so other sites behind the same address (shared CDNs) are matched
-    /// too, and a connection opened before this call is not covered by a brand-new address.
+    /// too, and a connection opened before the filters are in place is not covered by a brand-new
+    /// address. An address that no answer has confirmed for an hour is dropped again.
     pub fn on_dns_resolved(&self, domain: &str, ips: &[IpAddr]) -> Result<(), FirewallError> {
         let domain = normalize_domain(domain)?;
-        let mut state = self.lock();
-        let State { policy, dns, .. } = &mut *state;
-        let in_use = |name: &str| policy.rules.iter().any(|r| r.domain() == Some(name));
-        if dns.record(&domain, ips, in_use) && in_use(&domain) {
-            self.sync(&mut state, now_ms())?;
+        let sent = self
+            .dns_answers
+            .as_ref()
+            .map(|s| s.send((domain, ips.to_vec())));
+        if !matches!(sent, Some(Ok(()))) {
+            tracing::error!("the DNS worker is gone, domain rules are no longer updated");
         }
         Ok(())
     }
 
-    /// Lifts expired rules, activates rules whose executable has appeared and recovers a lost
-    /// WFP session. Call periodically, e.g. every 10 seconds.
+    /// Lifts expired rules and DNS answers, activates rules whose executable has appeared and
+    /// recovers a lost WFP session. Call periodically, e.g. every 10 seconds.
     pub fn maintain(&self) -> Result<(), FirewallError> {
-        self.sync(&mut self.lock(), now_ms())
+        self.maintain_at(now_ms())
+    }
+
+    pub(crate) fn maintain_at(&self, now: i64) -> Result<(), FirewallError> {
+        self.shared.sync(&mut self.lock(), now)
     }
 }
 
@@ -528,7 +643,7 @@ impl FirewallEngine for AegisFirewall {
         // The address behind the prompt must be covered even if no DNS answer was observed.
         if let (Some(domain), Ok(ip)) = (stored.domain(), prompt.remote_ip.parse()) {
             let State { policy, dns, .. } = &mut *state;
-            dns.record(domain, &[ip], |name| {
+            dns.record(domain, &[ip], now_ms(), |name| {
                 policy.rules.iter().any(|r| r.domain() == Some(name))
             });
         }

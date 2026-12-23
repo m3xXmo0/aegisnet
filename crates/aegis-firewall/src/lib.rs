@@ -15,7 +15,10 @@ mod tests;
 #[cfg(windows)]
 mod wfp;
 
-pub use engine::{AegisFirewall, BlockedConnection, EnforcementStatus, FirewallConfig, Verdict};
+pub use engine::{
+    AegisFirewall, BlockedConnection, EnforcementStatus, FirewallConfig, SkipReason, SkippedRule,
+    Verdict,
+};
 pub use error::FirewallError;
 
 use aegis_types::{

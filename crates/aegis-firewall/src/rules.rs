@@ -18,8 +18,8 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(FirewallError::InvalidRule(message.into()))
 }
 
-/// An IP network with its host bits cleared. IPv4-mapped IPv6 input becomes IPv4, because
-/// that is how WFP classifies such traffic.
+/// An IP network with its host bits cleared. IPv4-mapped IPv6 input becomes IPv4, so that every
+/// notation of a network compares equal. [`Self::in_family`] maps it back for WFP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct IpNet {
     addr: IpAddr,
@@ -61,6 +61,18 @@ impl IpNet {
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         ip.is_ipv4() == self.addr.is_ipv4() && Self::new(ip, self.prefix) == Some(*self)
+    }
+
+    /// The network as the WFP layers of one address family see it, if they can. An IPv4 host is
+    /// `::ffff:a.b.c.d` on the IPv6 layers when a dual-stack socket talks to it.
+    fn in_family(self, ipv6: bool) -> Option<Self> {
+        match self.addr {
+            IpAddr::V4(v4) if ipv6 => Some(Self {
+                addr: v4.to_ipv6_mapped().into(),
+                prefix: self.prefix + 96,
+            }),
+            addr => (addr.is_ipv6() == ipv6).then_some(self),
+        }
     }
 
     pub(crate) fn addr(&self) -> IpAddr {
@@ -288,7 +300,11 @@ impl StoredRule {
     }
 
     pub(crate) fn is_live(&self, now_ms: i64) -> bool {
-        self.rule.enabled && self.rule.expires_at_ms.is_none_or(|end| end > now_ms)
+        self.rule.enabled && !self.is_expired(now_ms)
+    }
+
+    pub(crate) fn is_expired(&self, now_ms: i64) -> bool {
+        self.rule.expires_at_ms.is_some_and(|end| end <= now_ms)
     }
 
     /// Precedence: higher priority first; at equal priority saved rules beat session rules and
@@ -332,11 +348,14 @@ impl StoredRule {
         for remote in remotes {
             for direction in [Direction::Outbound, Direction::Inbound] {
                 for ipv6 in [false, true] {
-                    if target.direction.is_some_and(|d| d != direction)
-                        || remote.is_some_and(|net| net.addr.is_ipv6() != ipv6)
-                    {
+                    if target.direction.is_some_and(|d| d != direction) {
                         continue;
                     }
+                    let remote = match remote.map(|net| net.in_family(ipv6)) {
+                        Some(None) => continue,
+                        Some(net) => net,
+                        None => None,
+                    };
                     specs.push(FilterSpec {
                         rule_id: self.rule.id.clone(),
                         block,
@@ -840,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn address_rule_uses_only_its_own_family() {
+    fn ipv6_rule_uses_only_its_own_family() {
         let specs = block(FirewallRuleTarget {
             remote_cidr: Some("2001:db8::/32".into()),
             remote_port: Some(53),
@@ -854,6 +873,51 @@ mod tests {
         assert_eq!(specs[0].remote_port, Some(53));
         assert_eq!(specs[0].protocol, Some(17));
         assert_eq!(specs[0].remote.unwrap().prefix(), 32);
+    }
+
+    /// A dual-stack IPv6 socket reaches IPv4 hosts through `::ffff:0:0/96`.
+    #[test]
+    fn ipv4_targets_also_cover_dual_stack_sockets() {
+        let mut dns = DomainIndex::default();
+        dns.record("a.test", &["1.2.3.4".parse().unwrap()], 0, |_| false);
+        let remotes = |target| {
+            let specs = block(FirewallRuleTarget {
+                direction: Some(Direction::Outbound),
+                ..target
+            })
+            .compile(&dns);
+            let remotes = specs.iter().map(|spec| {
+                let net = spec.remote.unwrap();
+                (spec.ipv6, format!("{}/{}", net.addr(), net.prefix()))
+            });
+            remotes.collect::<Vec<_>>()
+        };
+        let both = |v4: &str, mapped: &str| vec![(false, v4.into()), (true, mapped.into())];
+
+        let host = both("1.2.3.4/32", "::ffff:1.2.3.4/128");
+        let by_ip = FirewallRuleTarget {
+            remote_ip: Some("1.2.3.4".into()),
+            ..target()
+        };
+        assert_eq!(remotes(by_ip), host);
+        let by_domain = FirewallRuleTarget {
+            domain: Some("a.test".into()),
+            ..target()
+        };
+        assert_eq!(remotes(by_domain), host);
+
+        for (cidr, v4, mapped) in [
+            ("10.1.2.3/8", "10.0.0.0/8", "::ffff:10.0.0.0/104"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8", "::ffff:10.0.0.0/104"),
+            // All of IPv4, but not all of IPv6.
+            ("0.0.0.0/0", "0.0.0.0/0", "::ffff:0.0.0.0/96"),
+        ] {
+            let by_cidr = FirewallRuleTarget {
+                remote_cidr: Some(cidr.into()),
+                ..target()
+            };
+            assert_eq!(remotes(by_cidr), both(v4, mapped), "{cidr}");
+        }
     }
 
     #[test]
@@ -879,13 +943,13 @@ mod tests {
         });
         assert!(by_domain.compile(&dns).is_empty());
 
-        dns.record("ads.test", &ips, |_| false);
+        dns.record("ads.test", &ips, 0, |_| false);
         let remotes: Vec<_> = by_domain
             .compile(&dns)
             .iter()
-            .map(|s| (s.ipv6, s.remote.unwrap().addr()))
+            .map(|s| s.remote.unwrap().addr().to_canonical())
             .collect();
-        assert_eq!(remotes, [(false, ips[0]), (false, ips[1]), (true, ips[2])]);
+        assert_eq!(remotes, [ips[0], ips[0], ips[1], ips[1], ips[2]]);
 
         let within = block(FirewallRuleTarget {
             domain: Some("ads.test".into()),
@@ -893,7 +957,7 @@ mod tests {
             direction: Some(Direction::Outbound),
             ..target()
         });
-        assert_eq!(within.compile(&dns).len(), 1);
+        assert_eq!(within.compile(&dns).len(), 2, "one per family");
     }
 
     #[test]
@@ -903,7 +967,7 @@ mod tests {
             ..target()
         })];
         let mut dns = DomainIndex::default();
-        dns.record("ads.test", &["1.1.1.1".parse().unwrap()], |_| false);
+        dns.record("ads.test", &["1.1.1.1".parse().unwrap()], 0, |_| false);
         let hit = |ip, domain| {
             let flow = Flow::new(APP, Protocol::Tcp, Direction::Outbound, ip, 443, domain);
             evaluate(&rules, &flow, &dns, 0).is_some()
