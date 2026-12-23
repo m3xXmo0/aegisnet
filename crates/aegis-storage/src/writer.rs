@@ -11,6 +11,11 @@ use crate::{
     MINUTE_MS,
 };
 
+/// Assumed for a sample whose predecessor is missing.
+const SAMPLE_INTERVAL_MS: i64 = 1_000;
+/// After a longer gap AegisNet was not running, and the sample does not cover it.
+const MAX_SAMPLE_GAP_MS: i64 = 10_000;
+
 const ADD_COUNTERS: &str = "bytes_sent = bytes_sent + excluded.bytes_sent,
     bytes_received = bytes_received + excluded.bytes_received,
     connection_count = connection_count + excluded.connection_count,
@@ -24,6 +29,8 @@ pub struct RollupDelta<'a> {
     pub domain: Option<&'a str>,
     pub country_code: Option<&'a str>,
     pub city: Option<&'a str>,
+    pub asn: Option<u32>,
+    pub org: Option<&'a str>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub connection_count: u32,
@@ -45,7 +52,8 @@ impl AegisStore {
         Ok(())
     }
 
-    /// Stores a per-second sample and adds it to its minute bucket.
+    /// Stores a sample and adds the bytes it stands for to its minute bucket: its rates, applied to
+    /// the time since the previous sample.
     pub fn insert_throughput_sample(&self, sample: &ThroughputSample) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -60,19 +68,30 @@ impl AegisStore {
             ])?;
         // A duplicate timestamp must not be counted twice in the minute bucket.
         if inserted == 1 {
+            let previous: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT MAX(timestamp_ms) FROM throughput_samples WHERE timestamp_ms < ?1",
+                )?
+                .query_row([sample.timestamp_ms], |row| row.get(0))?;
+            let interval_ms = previous
+                .map(|previous| sample.timestamp_ms - previous)
+                .filter(|gap| *gap <= MAX_SAMPLE_GAP_MS)
+                .unwrap_or(SAMPLE_INTERVAL_MS);
+            let bytes = |bps: u64| to_db(bps.saturating_mul(interval_ms.unsigned_abs()) / 1_000);
             tx.prepare_cached(
-                "INSERT INTO throughput_minutely VALUES (?1, ?2, ?3, 1, ?4, ?5)
+                "INSERT INTO throughput_minutely VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(bucket_start_ms) DO UPDATE SET
                     bytes_sent = bytes_sent + excluded.bytes_sent,
                     bytes_received = bytes_received + excluded.bytes_received,
-                    sample_count = sample_count + 1,
+                    duration_ms = duration_ms + excluded.duration_ms,
                     active_connections = MAX(active_connections, excluded.active_connections),
                     blocked_count = blocked_count + excluded.blocked_count",
             )?
             .execute(params![
                 bucket_start(sample.timestamp_ms, MINUTE_MS),
-                to_db(sample.upload_bps),
-                to_db(sample.download_bps),
+                bytes(sample.upload_bps),
+                bytes(sample.download_bps),
+                interval_ms,
                 sample.active_connections,
                 sample.blocked_count
             ])?;
@@ -99,8 +118,8 @@ impl AegisStore {
 
     /// Deletes data older than `retention_days` (at least one day).
     ///
-    /// Expired daily rollups are merged into per-app/per-country totals without domain or city, so
-    /// all-time statistics survive but the browsing history does not.
+    /// Expired daily rollups are merged into per-app/per-country totals without domain, city or
+    /// network owner, so all-time statistics survive but the browsing history does not.
     pub fn prune_old_data(&self, retention_days: u32) -> Result<()> {
         let now = now_ms();
         let cutoff = now - i64::from(retention_days.max(1)) * DAY_MS;
@@ -132,12 +151,13 @@ impl AegisStore {
             "DELETE FROM bandwidth_rollups_hourly WHERE bucket_start_ms < ?1",
             [cutoff],
         )?;
-        let expired = "bucket_start_ms < ?1 AND (domain <> '' OR city <> '')";
+        let expired =
+            "bucket_start_ms < ?1 AND (domain <> '' OR city <> '' OR asn <> 0 OR org <> '')";
         tx.execute(
             &format!(
                 "INSERT INTO bandwidth_rollups_daily
-                 SELECT bucket_start_ms, exe_path, '', country_code, '', SUM(bytes_sent),
-                        SUM(bytes_received), SUM(connection_count), SUM(blocked_count)
+                 SELECT bucket_start_ms, exe_path, '', country_code, '', 0, '',
+                        SUM(bytes_sent), SUM(bytes_received), SUM(connection_count), SUM(blocked_count)
                  FROM bandwidth_rollups_daily WHERE {expired}
                  GROUP BY bucket_start_ms, exe_path, country_code
                  ON CONFLICT DO UPDATE SET {ADD_COUNTERS}"
@@ -188,6 +208,7 @@ fn upsert_connection(conn: &Connection, record: &ConnectionRecord) -> Result<()>
             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
              ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT(id) DO UPDATE SET
+            direction = excluded.direction,
             domain = COALESCE(excluded.domain, domain),
             country_code = COALESCE(excluded.country_code, country_code),
             country_name = COALESCE(excluded.country_name, country_name),
@@ -241,6 +262,8 @@ fn upsert_connection(conn: &Connection, record: &ConnectionRecord) -> Result<()>
             domain: record.domain.as_deref(),
             country_code: geo.map(|g| g.country_code.as_str()),
             city: geo.and_then(|g| g.city.as_deref()),
+            asn: geo.and_then(|g| g.asn),
+            org: geo.and_then(|g| g.org.as_deref()),
             bytes_sent: u64::try_from(sent - old_sent).unwrap_or(0),
             bytes_received: u64::try_from(received - old_received).unwrap_or(0),
             connection_count: u32::from(is_new),
@@ -268,7 +291,7 @@ fn add_to_rollups(conn: &Connection, delta: &RollupDelta) -> Result<()> {
         ("bandwidth_rollups_daily", DAY_MS),
     ] {
         conn.prepare_cached(&format!(
-            "INSERT INTO {table} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO {table} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT DO UPDATE SET {ADD_COUNTERS}"
         ))?
         .execute(params![
@@ -277,6 +300,8 @@ fn add_to_rollups(conn: &Connection, delta: &RollupDelta) -> Result<()> {
             delta.domain.unwrap_or(""),
             delta.country_code.unwrap_or(""),
             delta.city.unwrap_or(""),
+            delta.asn.unwrap_or(0),
+            delta.org.unwrap_or(""),
             to_db(delta.bytes_sent),
             to_db(delta.bytes_received),
             delta.connection_count,

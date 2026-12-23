@@ -22,7 +22,7 @@ const RESOURCE_NOT_FOUND: i32 = -32002;
 const INSTRUCTIONS: &str = "Read-only forensics on the network activity AegisNet recorded on \
     this Windows PC. Start with get_network_overview, then drill down with query_connections \
     and explain_host. Timestamps are Unix milliseconds in UTC. A result with \"truncated\": true \
-    is incomplete: narrow the filters or raise the limit.";
+    is incomplete: narrow the filters, raise the limit or read on with offset.";
 
 struct RpcError {
     code: i32,

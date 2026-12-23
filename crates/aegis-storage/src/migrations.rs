@@ -3,8 +3,42 @@
 use anyhow::{bail, Result};
 use rusqlite::Connection;
 
+/// Rebuilds a rollup table with the network owner in its key, which SQLite cannot change in place.
+/// Traffic from before the upgrade has an unknown owner.
+macro_rules! add_network_owner {
+    ($table:literal) => {
+        concat!(
+            "CREATE TABLE rebuilt (
+                bucket_start_ms  INTEGER NOT NULL,
+                exe_path         TEXT NOT NULL COLLATE NOCASE,
+                domain           TEXT NOT NULL COLLATE NOCASE,
+                country_code     TEXT NOT NULL COLLATE NOCASE,
+                city             TEXT NOT NULL,
+                asn              INTEGER NOT NULL,
+                org              TEXT NOT NULL,
+                bytes_sent       INTEGER NOT NULL,
+                bytes_received   INTEGER NOT NULL,
+                connection_count INTEGER NOT NULL,
+                blocked_count    INTEGER NOT NULL,
+                PRIMARY KEY (bucket_start_ms, exe_path, domain, country_code, city, asn, org)
+            ) WITHOUT ROWID;
+            INSERT INTO rebuilt
+            SELECT bucket_start_ms, exe_path, domain, country_code, city, 0, '',
+                   bytes_sent, bytes_received, connection_count, blocked_count
+            FROM ",
+            $table,
+            "; DROP TABLE ",
+            $table,
+            "; ALTER TABLE rebuilt RENAME TO ",
+            $table,
+            ";"
+        )
+    };
+}
+
 /// Each entry upgrades the schema by one version. Never edit a released entry, append a new one.
-const MIGRATIONS: &[&str] = &[r#"
+pub(crate) const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE connections (
     id             TEXT PRIMARY KEY,
     pid            INTEGER NOT NULL,
@@ -166,7 +200,17 @@ CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
-"#];
+"#,
+    // 0 and '' stand for "unknown" in the new columns, as in the rest of the key.
+    concat!(
+        add_network_owner!("bandwidth_rollups_minutely"),
+        add_network_owner!("bandwidth_rollups_hourly"),
+        add_network_owner!("bandwidth_rollups_daily"),
+        // Every sample used to count as one second.
+        "ALTER TABLE throughput_minutely RENAME COLUMN sample_count TO duration_ms;
+         UPDATE throughput_minutely SET duration_ms = duration_ms * 1000;"
+    ),
+];
 
 /// Upgrades the database to the newest schema, one transaction per version.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {

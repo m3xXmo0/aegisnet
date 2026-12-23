@@ -4,7 +4,12 @@ use aegis_types::{
     ThroughputSample, TimeRange,
 };
 
-use crate::{now_ms, AegisStore, RollupDelta, DAY_MS, HOUR_MS, LOCAL_COUNTRY_CODE, MINUTE_MS};
+use rusqlite::{params, Connection};
+
+use crate::{
+    app_firewall_status, migrations, now_ms, AegisStore, RollupDelta, DAY_MS, HOUR_MS,
+    LOCAL_COUNTRY_CODE, MINUTE_MS,
+};
 
 const CHROME: &str = r"C:\Program Files\Google\Chrome\chrome.exe";
 const CURL: &str = r"C:\Windows\System32\curl.exe";
@@ -411,6 +416,9 @@ fn pruning_should_drop_details_but_keep_anonymous_totals() {
         let all = &store.query_app_summaries(TimeRange::All).unwrap()[0];
         assert_eq!(all.bytes_sent, 301);
         assert_eq!(all.unique_domains, 1, "expired domains are forgotten");
+        let networks = store.query_geo_breakdown(TimeRange::All).unwrap();
+        let owners: Vec<_> = networks.iter().map(|n| (n.asn, n.bytes_sent)).collect();
+        assert_eq!(owners, [(None, 300), (Some(13335), 1)]);
     }
 }
 
@@ -519,6 +527,310 @@ fn read_only_store_should_see_writes_but_reject_its_own() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn update_should_replace_a_direction_that_was_only_guessed() {
+    let store = store();
+    let mut record = connection("a", CHROME, "example.com", "DE", 1);
+    store.upsert_connections_batch(&[record.clone()]).unwrap();
+    record.direction = Direction::Inbound;
+    store.upsert_connections_batch(&[record]).unwrap();
+    let loaded = store
+        .query_connections(&ConnectionQuery::default())
+        .unwrap();
+    assert_eq!(loaded[0].direction, Direction::Inbound);
+}
+
+#[test]
+fn geo_queries_should_count_only_the_bytes_of_the_window() {
+    let store = store();
+    let long_running = connection("a", CHROME, "example.com", "DE", 1_000);
+    let mut now = long_running.clone();
+    (now.bytes_sent, now.bytes_received) = (1_100, 2_300);
+    store
+        .upsert_connections_batch(&[
+            aged(long_running, 3 * DAY_MS),
+            now,
+            connection("b", CURL, "b.test", "US", 7),
+            connection("c", CURL, "nas", LOCAL_COUNTRY_CODE, 5),
+        ])
+        .unwrap();
+
+    for (range, germany) in [
+        (TimeRange::Last15Min, (100, 300)),
+        (TimeRange::Last1Hour, (100, 300)),
+        (TimeRange::Last24Hours, (100, 300)),
+        (TimeRange::Last7Days, (1_100, 2_300)),
+        (TimeRange::Last30Days, (1_100, 2_300)),
+        (TimeRange::All, (1_100, 2_300)),
+    ] {
+        let networks = store.query_geo_breakdown(range).unwrap();
+        let network = networks
+            .iter()
+            .find(|n| n.country_code.as_deref() == Some("DE"))
+            .unwrap();
+        assert_eq!(
+            (network.bytes_sent, network.bytes_received),
+            germany,
+            "{range:?}"
+        );
+        assert_eq!(
+            (network.asn, network.org.as_deref(), network.unique_apps),
+            (Some(13335), Some("Cloudflare"), 1)
+        );
+        assert_eq!(network.country_name.as_deref(), Some("Country DE"));
+
+        let nodes = store.query_geo_nodes(range).unwrap();
+        let node = nodes.iter().find(|n| n.country_code == "DE").unwrap();
+        assert_eq!((node.bytes_sent, node.bytes_received), germany, "{range:?}");
+
+        let apps = store.query_app_summaries(range).unwrap();
+        assert_eq!(
+            networks.iter().map(|n| n.bytes_sent).sum::<u64>(),
+            apps.iter().map(|a| a.bytes_sent).sum::<u64>(),
+            "both views must add up to the same total, {range:?}"
+        );
+    }
+}
+
+#[test]
+fn throughput_totals_should_weigh_rates_with_the_sampled_interval() {
+    let sample = |timestamp_ms| ThroughputSample {
+        timestamp_ms,
+        upload_bps: 100,
+        download_bps: 200,
+        active_connections: 1,
+        blocked_count: 0,
+    };
+    let start = now_ms() - 2 * HOUR_MS;
+    for (offsets, seconds) in [
+        (&[0, 1_000, 2_000][..], 3.0),
+        (&[0, 2_000, 4_500][..], 5.5),
+        (&[0, 500, 1_000][..], 2.0),
+        // Nothing is known about the time in which AegisNet was not running.
+        (&[0, HOUR_MS][..], 2.0),
+        // A repeated timestamp is the same sample.
+        (&[0, 2_000, 2_000][..], 3.0),
+    ] {
+        let store = store();
+        for offset in offsets {
+            store
+                .insert_throughput_sample(&sample(start + offset))
+                .unwrap();
+        }
+        let overview = store.query_overview(TimeRange::Last24Hours).unwrap();
+        assert_eq!(
+            (overview.total_bytes_sent, overview.total_bytes_received),
+            ((100.0 * seconds) as u64, (200.0 * seconds) as u64),
+            "{offsets:?}"
+        );
+        assert!(
+            overview
+                .series
+                .iter()
+                .all(|p| (p.upload_bps, p.download_bps) == (100, 200)),
+            "a chart shows rates, whatever the interval: {offsets:?}"
+        );
+    }
+}
+
+#[test]
+fn connections_beyond_five_thousand_should_be_reachable() {
+    let store = store();
+    let records: Vec<_> = (0..5_010)
+        .map(|i| connection(&i.to_string(), CHROME, "a.test", "DE", 1))
+        .collect();
+    store.upsert_connections_batch(&records).unwrap();
+    let page = |limit, offset| {
+        let query = ConnectionQuery {
+            limit: Some(limit),
+            offset: Some(offset),
+            ..ConnectionQuery::default()
+        };
+        store.query_connections(&query).unwrap()
+    };
+    assert_eq!(page(5_500, 0).len(), 5_010, "the limit is what was asked");
+    assert_eq!(page(500, 5_000).len(), 10);
+}
+
+#[test]
+fn pages_should_neither_repeat_nor_skip_connections_seen_at_the_same_time() {
+    let store = store();
+    let now = now_ms();
+    let records: Vec<_> = (100..300)
+        .rev()
+        .map(|i| {
+            let exe = format!(r"C:\app{}.exe", i * 7 % 13);
+            let mut record = connection(&i.to_string(), &exe, "a.test", "DE", 1);
+            record.last_seen_ms = now;
+            record
+        })
+        .collect();
+    store.upsert_connections_batch(&records).unwrap();
+    for active_only in [None, Some(true)] {
+        let mut seen = Vec::new();
+        for offset in (0..200).step_by(9) {
+            let query = ConnectionQuery {
+                active_only,
+                limit: Some(9),
+                offset: Some(offset),
+                ..ConnectionQuery::default()
+            };
+            let page = store.query_connections(&query).unwrap();
+            seen.extend(page.into_iter().map(|record| record.id));
+        }
+        let expected: Vec<_> = (100..300).map(|i| i.to_string()).collect();
+        assert_eq!(seen, expected, "active_only: {active_only:?}");
+    }
+}
+
+#[test]
+fn app_summary_should_ignore_rules_for_inbound_traffic_only() {
+    let store = store();
+    store
+        .upsert_connections_batch(&[connection("1", CURL, "a.test", "DE", 5)])
+        .unwrap();
+    let status = || store.query_app_summaries(TimeRange::All).unwrap()[0].firewall_status;
+
+    let mut inbound = rule("inbound", Some(CURL), RuleAction::Block, 900);
+    inbound.target.direction = Some(Direction::Inbound);
+    store.save_rule(&inbound).unwrap();
+    assert_eq!(status(), RuleAction::Allow, "the app can still connect");
+
+    let mut outbound = rule("outbound", Some(CURL), RuleAction::Block, 100);
+    outbound.target.direction = Some(Direction::Outbound);
+    store.save_rule(&outbound).unwrap();
+    assert_eq!(status(), RuleAction::Block);
+}
+
+#[test]
+fn app_summary_should_not_report_blocks_while_the_firewall_is_off() {
+    let store = store();
+    store
+        .upsert_connections_batch(&[connection("1", CURL, "a.test", "DE", 5)])
+        .unwrap();
+    store
+        .save_rule(&rule("block", Some(CURL), RuleAction::Block, 100))
+        .unwrap();
+    let off = AegisSettings {
+        firewall_enabled: false,
+        default_outbound_action: RuleAction::Block,
+        ..AegisSettings::default()
+    };
+    store.save_settings(&off).unwrap();
+    let apps = store.query_app_summaries(TimeRange::All).unwrap();
+    assert_eq!(apps[0].firewall_status, RuleAction::Allow);
+}
+
+#[test]
+fn firewall_status_should_follow_the_precedence_of_the_firewall() {
+    let settings = AegisSettings::default();
+    let block = |priority| rule("block", Some(CURL), RuleAction::Block, priority);
+    let allow = |priority| rule("allow", Some(CURL), RuleAction::Allow, priority);
+    let ask = |priority| rule("ask", Some(CURL), RuleAction::Ask, priority);
+    for (saved, session, expected, why) in [
+        (vec![], vec![], RuleAction::Allow, "default action"),
+        (vec![], vec![block(1)], RuleAction::Block, "session only"),
+        (
+            vec![allow(1)],
+            vec![block(2)],
+            RuleAction::Block,
+            "priority",
+        ),
+        (vec![allow(1)], vec![block(1)], RuleAction::Allow, "saved"),
+        (vec![ask(1)], vec![allow(1)], RuleAction::Allow, "answered"),
+        (
+            vec![ask(1), allow(1)],
+            vec![],
+            RuleAction::Allow,
+            "ask last",
+        ),
+        (
+            vec![block(1), ask(1)],
+            vec![],
+            RuleAction::Block,
+            "ask last",
+        ),
+    ] {
+        let status = app_firewall_status(CURL, &settings, &saved, &session);
+        assert_eq!(status, expected, "{why}");
+    }
+    let off = AegisSettings {
+        firewall_enabled: false,
+        ..settings
+    };
+    let status = app_firewall_status(CURL, &off, &[block(1)], &[block(2)]);
+    assert_eq!(status, RuleAction::Allow, "switched off");
+}
+
+#[test]
+fn unread_anomalies_behind_hundreds_of_read_ones_should_be_reachable() {
+    let store = store();
+    for i in 0..300 {
+        let mut read = alert(&format!("read{i}"), 1_000 + i);
+        read.acknowledged = true;
+        store.insert_anomaly(&read).unwrap();
+    }
+    // Raised in the same millisecond, so only the id tells them apart.
+    for id in ["c", "a", "e", "b", "d"] {
+        store.insert_anomaly(&alert(id, 1)).unwrap();
+    }
+    let page = |limit, offset, unacknowledged_only| -> Vec<String> {
+        let alerts = store
+            .query_anomalies(limit, offset, unacknowledged_only)
+            .unwrap();
+        alerts.into_iter().map(|alert| alert.id).collect()
+    };
+    assert!(!page(200, 0, false).contains(&"a".to_owned()));
+    assert_eq!(page(200, 0, true), ["a", "b", "c", "d", "e"]);
+    assert_eq!(page(2, 0, true), ["a", "b"]);
+    assert_eq!(page(2, 2, true), ["c", "d"]);
+    assert_eq!(page(2, 4, true), ["e"]);
+    assert_eq!(
+        page(10, 298, false),
+        ["read1", "read0", "a", "b", "c", "d", "e"]
+    );
+}
+
+#[test]
+fn upgrade_should_keep_the_totals_of_an_older_database() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(migrations::MIGRATIONS[0]).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    let now = now_ms();
+    for (table, width) in [
+        ("minutely", MINUTE_MS),
+        ("hourly", HOUR_MS),
+        ("daily", DAY_MS),
+    ] {
+        conn.execute(
+            &format!(
+                "INSERT INTO bandwidth_rollups_{table}
+                 VALUES (?1, ?2, 'a.test', 'DE', '', 10, 20, 1, 0)"
+            ),
+            params![now - now % width, CURL],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO throughput_minutely VALUES (?1, 600, 1200, 60, 1, 0)",
+        [now - now % MINUTE_MS],
+    )
+    .unwrap();
+
+    let store = AegisStore::migrated(conn).unwrap();
+    for range in [TimeRange::Last1Hour, TimeRange::Last7Days, TimeRange::All] {
+        let network = store.query_geo_breakdown(range).unwrap().remove(0);
+        assert_eq!((network.bytes_sent, network.bytes_received), (10, 20));
+        assert_eq!((network.asn, network.org), (None, None));
+        let apps = store.query_app_summaries(range).unwrap();
+        assert_eq!(apps[0].bytes_sent, 10);
+    }
+    let overview = store.query_overview(TimeRange::Last24Hours).unwrap();
+    assert_eq!(overview.total_bytes_sent, 600);
+    let point = overview.series[0];
+    assert_eq!((point.upload_bps, point.download_bps), (10, 20));
+}
+
 /// Run with `cargo test --release -p aegis-storage -- --ignored --nocapture`.
 #[test]
 #[ignore = "benchmark, inserts one million rows"]
@@ -552,9 +864,9 @@ fn queries_should_stay_fast_with_a_million_rows() {
             .execute_batch(&format!(
                 "INSERT INTO bandwidth_rollups_{table}
                  SELECT last_seen_ms - last_seen_ms % {width}, exe_path, domain, country_code, city,
-                        SUM(bytes_sent), SUM(bytes_received), COUNT(*), 0
+                        asn, org, SUM(bytes_sent), SUM(bytes_received), COUNT(*), 0
                  FROM connections WHERE '{table}' <> 'minutely' OR last_seen_ms > {}
-                 GROUP BY 1, 2, 3, 4, 5",
+                 GROUP BY 1, 2, 3, 4, 5, 6, 7",
                 now_ms() - 2 * HOUR_MS
             ))
             .unwrap();
@@ -610,6 +922,9 @@ fn queries_should_stay_fast_with_a_million_rows() {
         });
         time(&format!("geo nodes {range:?}"), &|| {
             drop(store.query_geo_nodes(range).unwrap())
+        });
+        time(&format!("geo breakdown {range:?}"), &|| {
+            drop(store.query_geo_breakdown(range).unwrap())
         });
     }
     time("explain host", &|| {

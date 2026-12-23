@@ -20,6 +20,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use queries::{GeoBreakdownRow, HostAppUsage, HostReport};
+pub use rules::app_firewall_status;
 pub use writer::RollupDelta;
 
 /// `GeoInfo::country_code` used for private, link-local and other non-internet addresses.
