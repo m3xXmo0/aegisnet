@@ -7,7 +7,7 @@
     "build:ui": "pnpm --dir ui build",
     "typecheck:ui": "pnpm --dir ui typecheck",
     "test:ui": "pnpm --dir ui test",
-    "tauri:dev": "pnpm --dir ui tauri dev",
-    "tauri:build": "pnpm --dir ui tauri build"
+    "tauri:dev": "ui\\node_modules\\.bin\\tauri.cmd dev",
+    "tauri:build": "ui\\node_modules\\.bin\\tauri.cmd build"
   }
 }
