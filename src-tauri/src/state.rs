@@ -5,14 +5,17 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use aegis_core::{TelemetryEngine, WindowsTelemetryEngine};
-use aegis_firewall::{AegisFirewall, EnforcementStatus, FirewallConfig, FirewallEngine};
+use aegis_firewall::{
+    AegisFirewall, BlockedConnection, EnforcementStatus, FirewallConfig, FirewallEngine,
+};
 use aegis_storage::AegisStore;
 use aegis_types::{
     AegisSettings, AnomalyAlert, AppTrafficSummary, AskToConnectDecision, AskToConnectPrompt,
-    ConnectionQuery, ConnectionRecord, CreateFirewallRuleRequest, FirewallRule, GeoMapNode,
-    OverviewSnapshot, RuleAction, ThroughputSample, TimeRange,
+    ConnectionQuery, ConnectionRecord, CreateFirewallRuleRequest, Direction, FirewallRule,
+    GeoMapNode, OverviewSnapshot, RuleAction, ThroughputSample, TimeRange,
 };
 use anyhow::{ensure, Context, Result};
 
@@ -20,6 +23,8 @@ use anyhow::{ensure, Context, Result};
 const HEARTBEAT_MS: i64 = 30_000;
 /// Protects the WebView from bursts. The dashboard reloads the full list every ten seconds.
 const MAX_CONNECTION_EVENTS: usize = 500;
+/// Programs retry when they are blocked. Attempts within this time count as one.
+const BLOCK_WINDOW: Duration = Duration::from_secs(60);
 const MAINTAIN_TICKS: u64 = 10;
 const PRUNE_TICKS: u64 = 3600;
 const DEFAULT_ALERTS: u32 = 200;
@@ -43,6 +48,10 @@ struct Live {
     connections: HashMap<String, ConnectionRecord>,
     /// The last batch could not be saved, so the next one must contain everything.
     unsaved: bool,
+    /// Blocked attempts that are not saved yet.
+    unsaved_blocks: Vec<ConnectionRecord>,
+    /// When an attempt was last recorded, by everything that a retry has in common with it.
+    recent_blocks: HashMap<BlockedConnection, Instant>,
     announced_prompts: HashSet<String>,
     last_sample_ms: i64,
     /// Connections blocked since the last sample.
@@ -75,6 +84,7 @@ impl AppState {
             is_elevated: enforce,
             enabled: settings.firewall_enabled,
             ask_to_connect_enabled: settings.ask_to_connect_enabled,
+            default_outbound_action: settings.default_outbound_action,
             rules: store.list_rules()?,
         }));
         let listener = Arc::clone(&firewall);
@@ -140,13 +150,17 @@ impl AppState {
         }
         Tick {
             alerts,
-            connections: self.update_connections(&mut live),
+            connections: self.update_connections(&mut live, self.firewall.drain_blocked()),
             prompts: self.new_prompts(&mut live),
             sample: self.record_sample(&mut live),
         }
     }
 
-    fn update_connections(&self, live: &mut Live) -> Vec<ConnectionRecord> {
+    fn update_connections(
+        &self,
+        live: &mut Live,
+        blocked: Vec<BlockedConnection>,
+    ) -> Vec<ConnectionRecord> {
         let status = self.firewall.enforcement_status();
         let enforced = matches!(status, EnforcementStatus::Active { .. });
         let save_all = std::mem::take(&mut live.unsaved);
@@ -191,9 +205,16 @@ impl AppState {
             live.connections.insert(current.id.clone(), current);
         }
 
-        if let Err(error) = self.store.upsert_connections_batch(&changed) {
-            tracing::error!(%error, "saving connections failed, retrying with the next tick");
-            live.unsaved = true;
+        self.record_blocked(live, blocked, &mut hits);
+        changed.extend_from_slice(&live.unsaved_blocks);
+
+        match self.store.upsert_connections_batch(&changed) {
+            Ok(()) => live.unsaved_blocks.clear(),
+            Err(error) => {
+                tracing::error!(%error, "saving connections failed, retrying with the next tick");
+                live.unsaved = true;
+                live.unsaved_blocks.truncate(MAX_CONNECTION_EVENTS);
+            }
         }
         for (rule_id, count) in hits {
             let saved = self.store.add_rule_hits(&rule_id, count);
@@ -201,6 +222,58 @@ impl AppState {
         }
         changed.truncate(MAX_CONNECTION_EVENTS);
         changed
+    }
+
+    /// Turns attempts that never became a connection into records of closed connections.
+    fn record_blocked(
+        &self,
+        live: &mut Live,
+        blocked: Vec<BlockedConnection>,
+        hits: &mut HashMap<String, u64>,
+    ) {
+        live.recent_blocks
+            .retain(|_, recorded| recorded.elapsed() < BLOCK_WINDOW);
+        for attempt in blocked {
+            let mut retry = attempt.clone();
+            // The side that connects picks a new port every time.
+            match retry.direction {
+                Direction::Outbound => retry.local.set_port(0),
+                Direction::Inbound => retry.remote.set_port(0),
+            }
+            if live.recent_blocks.contains_key(&retry) {
+                continue;
+            }
+            live.recent_blocks.insert(retry, Instant::now());
+
+            let remote_ip = attempt.remote.ip().to_string();
+            let now = chrono::Utc::now().timestamp_millis();
+            let record = ConnectionRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                process: self.telemetry.describe_program(&attempt.exe_path),
+                protocol: attempt.protocol,
+                direction: attempt.direction,
+                local_ip: attempt.local.ip().to_string(),
+                local_port: attempt.local.port(),
+                domain: self.telemetry.resolve_domain(&remote_ip),
+                geo: self.telemetry.resolve_geo(&remote_ip),
+                remote_ip,
+                remote_port: attempt.remote.port(),
+                bytes_sent: 0,
+                bytes_received: 0,
+                upload_bps: 0,
+                download_bps: 0,
+                action: RuleAction::Block,
+                first_seen_ms: now,
+                last_seen_ms: now,
+                is_active: false,
+            };
+            // Counts the hit and asks, if the policy says so.
+            if let Some(rule_id) = self.firewall.observe_connection(&record).rule_id {
+                *hits.entry(rule_id).or_default() += 1;
+            }
+            live.blocked += 1;
+            live.unsaved_blocks.push(record);
+        }
     }
 
     fn new_prompts(&self, live: &mut Live) -> Vec<AskToConnectPrompt> {
@@ -346,14 +419,7 @@ impl AppState {
         let mut settings = lock(&self.settings);
         let mut new = settings.clone();
         change(&mut new);
-        // Accepting it would promise protection that the firewall engine does not provide yet.
-        ensure!(
-            new.default_outbound_action == RuleAction::Allow,
-            "only \"Allow\" is supported as default outbound policy, use rules or Ask-to-Connect"
-        );
-        self.firewall.set_enabled(new.firewall_enabled)?;
-        self.firewall
-            .set_ask_to_connect_enabled(new.ask_to_connect_enabled);
+        self.firewall.apply_settings(&new)?;
         self.telemetry.update_settings(new.clone());
         *settings = new.clone();
         self.store.save_settings(&new).context(NOT_SAVED)?;
@@ -377,5 +443,67 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn log_error<T, E: std::fmt::Display>(action: &str, result: Result<T, E>) {
     if let Err(error) = result {
         tracing::error!("{action} failed: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_types::Protocol;
+
+    #[test]
+    fn blocked_attempts_are_saved_counted_and_asked_about_once() {
+        let settings = AegisSettings {
+            ask_to_connect_enabled: true,
+            default_outbound_action: RuleAction::Block,
+            ..Default::default()
+        };
+        let firewall = AegisFirewall::new(FirewallConfig {
+            is_elevated: false,
+            enabled: true,
+            ask_to_connect_enabled: true,
+            default_outbound_action: RuleAction::Block,
+            rules: Vec::new(),
+        });
+        let telemetry = WindowsTelemetryEngine::new(settings.clone(), HashMap::new());
+        let store = AegisStore::open_in_memory().unwrap();
+        let state = AppState::new(store, Box::new(telemetry), Arc::new(firewall), settings);
+
+        let attempt = |local_port, remote: &str| BlockedConnection {
+            exe_path: r"C:\Apps\App.exe".into(),
+            protocol: Protocol::Tcp,
+            direction: Direction::Outbound,
+            local: ([10, 0, 0, 2], local_port).into(),
+            remote: remote.parse().unwrap(),
+        };
+        let mut live = Live::default();
+        let attempts = vec![
+            attempt(50_000, "203.0.113.7:443"),
+            attempt(50_001, "203.0.113.7:443"),
+            attempt(50_002, "203.0.113.7:80"),
+        ];
+        let news = state.update_connections(&mut live, attempts);
+        assert_eq!((news.len(), live.blocked), (2, 2), "a retry is no news");
+        assert_eq!(
+            (&*news[0].process.name, news[0].is_active),
+            ("App.exe", false)
+        );
+        assert_eq!(state.new_prompts(&mut live).len(), 2);
+
+        let retry = vec![attempt(50_003, "203.0.113.7:443")];
+        assert!(state
+            .update_connections(&mut live, retry.clone())
+            .is_empty());
+        let saved = state.connections(&ConnectionQuery::default()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|c| c.action == RuleAction::Block));
+        let overview = state.overview(TimeRange::Last15Min).unwrap();
+        assert_eq!(overview.blocked_connections, 2);
+
+        let long_ago = Instant::now().checked_sub(BLOCK_WINDOW).unwrap();
+        live.recent_blocks
+            .values_mut()
+            .for_each(|at| *at = long_ago);
+        assert_eq!(state.update_connections(&mut live, retry).len(), 1);
     }
 }

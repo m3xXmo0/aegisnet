@@ -27,6 +27,8 @@ aegis-types.workspace = true
 aegis-core.workspace = true
 aegis-firewall.workspace = true
 aegis-storage.workspace = true
+chrono.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

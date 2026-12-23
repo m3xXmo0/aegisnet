@@ -4,14 +4,15 @@
 //! even if the process crashes. AegisNet therefore can never leave a machine without network,
 //! and in return enforces rules only while it is running.
 
-use crate::engine::FilterBackend;
+use crate::engine::{BlockedConnection, FilterBackend};
 use crate::error::FirewallError;
 use crate::rules::{v4_mask, FilterSpec};
-use aegis_types::Direction;
+use aegis_types::{Direction, Protocol};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use windows::core::{w, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
@@ -30,6 +31,8 @@ static SUBLAYER_KEY: GUID = GUID::from_u128(0xc488447e_ff4b_4f5c_80ba_299f19c2a9
 /// Above the Windows Defender Firewall sublayers, so AegisNet blocks are decided first.
 const SUBLAYER_WEIGHT: u16 = 0xF000;
 const TXN_TIMEOUT_MS: u32 = 5_000;
+/// Further drops are lost if nobody collects them. Other firewalls' drops count too.
+const MAX_QUEUED_DROPS: usize = 4096;
 
 const LAYERS: [GUID; 4] = [
     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -313,6 +316,19 @@ fn add_filter(
         );
     }
 
+    if spec.except_loopback {
+        conditions.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_FLAGS,
+            matchType: FWP_MATCH_FLAGS_NONE_SET,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                },
+            },
+        });
+    }
+
     // A block is final. A permit stays overridable, so it never punches a hole into
     // Windows Defender Firewall.
     let (action, flags) = if spec.block {
@@ -404,10 +420,163 @@ fn register(engine: &EngineHandle) -> Result<()> {
     transaction.commit()
 }
 
+/// A dropped connection and the id of the filter behind it, which may belong to anyone.
+type NetDrop = (u64, BlockedConnection);
+
+/// Listens to the drops of all WFP filters. Fields are dropped in order: the engine closes
+/// before the sender is freed.
+struct DropMonitor {
+    engine: EngineHandle,
+    subscription: HANDLE,
+    received: Receiver<NetDrop>,
+    /// WFP holds a pointer to it for as long as the subscription exists.
+    _sender: Box<SyncSender<NetDrop>>,
+}
+
+// SAFETY: like the engine handle, the subscription handle has no thread affinity and is only
+// used through the owning `DropMonitor`. The sender may be used from any thread by itself.
+unsafe impl Send for DropMonitor {}
+
+impl DropMonitor {
+    fn open() -> Result<Self> {
+        let engine = EngineHandle::open(GUID::zeroed(), FWPM_SESSION_FLAG_DYNAMIC)?;
+        let (sender, received) = sync_channel(MAX_QUEUED_DROPS);
+        let sender = Box::new(sender);
+        // Without conditions it selects every event.
+        let mut template = FWPM_NET_EVENT_ENUM_TEMPLATE0::default();
+        let request = FWPM_NET_EVENT_SUBSCRIPTION0 {
+            enumTemplate: &mut template,
+            ..Default::default()
+        };
+        let mut subscription = HANDLE::default();
+        // SAFETY: `request` and `template` are aligned locals that WFP copies during the call.
+        // The context points into the boxed sender, whose address is stable and which `Self`
+        // keeps alive until the subscription has ended.
+        let code = unsafe {
+            FwpmNetEventSubscribe1(
+                engine.0,
+                &request,
+                Some(on_net_event),
+                Some(ptr::from_ref::<SyncSender<NetDrop>>(&sender).cast()),
+                &mut subscription,
+            )
+        };
+        check("FwpmNetEventSubscribe1", code)?;
+        Ok(Self {
+            engine,
+            subscription,
+            received,
+            _sender: sender,
+        })
+    }
+}
+
+impl Drop for DropMonitor {
+    fn drop(&mut self) {
+        // SAFETY: both handles are open and the subscription is ended only here. The call waits
+        // for a running callback, which cannot deadlock because `on_net_event` takes no locks.
+        let code = unsafe { FwpmNetEventUnsubscribe0(self.engine.0, self.subscription) };
+        if let Err(error) = check("FwpmNetEventUnsubscribe0", code) {
+            tracing::warn!(%error, "ending the WFP event subscription failed");
+        }
+    }
+}
+
+/// # Safety
+/// Only WFP may call this, for a subscription made by [`DropMonitor::open`].
+unsafe extern "system" fn on_net_event(context: *mut c_void, event: *const FWPM_NET_EVENT2) {
+    // SAFETY: `context` is the boxed sender, which outlives the subscription and is only used
+    // through shared references. WFP passes a valid event for the duration of the callback.
+    let (sender, event) = unsafe { (&*context.cast::<SyncSender<NetDrop>>(), &*event) };
+    // SAFETY: the event comes from WFP.
+    if let Some(drop) = unsafe { parse_drop(event) } {
+        // WFP must not be held up, so a full queue loses the event.
+        let _ = sender.try_send(drop);
+    }
+}
+
+/// Decodes a drop. The direction is a placeholder that the filter behind it settles.
+///
+/// # Safety
+/// The type tag, header flags, pointers and sizes in `event` must be consistent, as in every
+/// event that WFP delivers.
+unsafe fn parse_drop(event: &FWPM_NET_EVENT2) -> Option<NetDrop> {
+    const NEEDED: u32 = FWPM_NET_EVENT_FLAG_IP_VERSION_SET
+        | FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET
+        | FWPM_NET_EVENT_FLAG_LOCAL_ADDR_SET
+        | FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET;
+    let header = &event.header;
+    if event.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP || header.flags & NEEDED != NEEDED {
+        return None;
+    }
+    // SAFETY: the type tag, checked above, names this union member; it is null or valid.
+    let drop = unsafe { event.Anonymous.classifyDrop.as_ref() }?;
+    let (local, remote): (IpAddr, IpAddr) = match header.ipVersion {
+        // SAFETY: both addresses are set and `ipVersion` names the member. IPv4 addresses are in
+        // host byte order.
+        FWP_IP_VERSION_V4 => unsafe {
+            (
+                Ipv4Addr::from(header.Anonymous1.localAddrV4).into(),
+                Ipv4Addr::from(header.Anonymous2.remoteAddrV4).into(),
+            )
+        },
+        // SAFETY: as above; IPv6 addresses are plain byte arrays.
+        FWP_IP_VERSION_V6 => unsafe {
+            (
+                Ipv6Addr::from(header.Anonymous1.localAddrV6.byteArray16).into(),
+                Ipv6Addr::from(header.Anonymous2.remoteAddrV6.byteArray16).into(),
+            )
+        },
+        _ => return None,
+    };
+    let protocol = match header.ipProtocol {
+        6 => Protocol::Tcp,
+        17 => Protocol::Udp,
+        1 | 58 => Protocol::Icmp,
+        _ => Protocol::Other,
+    };
+    let port = |flag, port| {
+        // ICMP events carry type and code in the port fields.
+        let is_set = header.flags & flag != 0 && protocol != Protocol::Icmp;
+        if is_set {
+            port
+        } else {
+            0
+        }
+    };
+    let app_id = &header.appId;
+    let exe_path = if header.flags & FWPM_NET_EVENT_FLAG_APP_ID_SET != 0 && !app_id.data.is_null() {
+        // SAFETY: the blob holds `size` readable bytes during the callback. They are read as
+        // bytes, which need no alignment, and copied out.
+        let bytes = unsafe { std::slice::from_raw_parts(app_id.data, app_id.size as usize) };
+        let units = bytes.as_chunks::<2>().0.iter();
+        let units = units.map(|unit| u16::from_ne_bytes(*unit));
+        String::from_utf16_lossy(&units.take_while(|unit| *unit != 0).collect::<Vec<_>>())
+    } else {
+        String::new()
+    };
+    let connection = BlockedConnection {
+        exe_path,
+        protocol,
+        direction: Direction::Outbound,
+        local: SocketAddr::new(
+            local,
+            port(FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET, header.localPort),
+        ),
+        remote: SocketAddr::new(
+            remote,
+            port(FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET, header.remotePort),
+        ),
+    };
+    Some((drop.filterId, connection))
+}
+
 /// An elevated WFP session holding the AegisNet provider, sublayer and filters.
 pub(crate) struct WfpSession {
     engine: EngineHandle,
     applied: HashMap<FilterSpec, u64>,
+    /// `None` if drops cannot be observed. Filters work without it.
+    drops: Option<DropMonitor>,
 }
 
 impl WfpSession {
@@ -418,10 +587,14 @@ impl WfpSession {
         let engine = EngineHandle::open(SESSION_KEY, FWPM_SESSION_FLAG_DYNAMIC)?;
         remove_leftovers(&EngineHandle::open(GUID::zeroed(), 0)?)?;
         register(&engine)?;
+        let drops = DropMonitor::open()
+            .inspect_err(|error| tracing::warn!(%error, "blocked connections are not counted"))
+            .ok();
         tracing::info!("WFP session opened");
         Ok(Self {
             engine,
             applied: HashMap::new(),
+            drops,
         })
     }
 }
@@ -465,16 +638,38 @@ impl FilterBackend for WfpSession {
         self.applied.extend(added);
         Ok(skipped)
     }
+
+    fn drain_blocked(&mut self) -> Vec<BlockedConnection> {
+        let Some(monitor) = &self.drops else {
+            return Vec::new();
+        };
+        let filters = self.applied.iter();
+        let own: HashMap<u64, Direction> = filters.map(|(s, id)| (*id, s.direction)).collect();
+        let drops = monitor.received.try_iter();
+        drops
+            .filter_map(|(filter_id, connection)| {
+                let direction = *own.get(&filter_id)?;
+                Some(BlockedConnection {
+                    direction,
+                    ..connection
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{AegisFirewall, EnforcementStatus, FirewallConfig, FirewallEngine};
-    use aegis_types::{CreateFirewallRuleRequest, FirewallRuleTarget, Protocol, RuleAction};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::time::Duration;
+    use aegis_types::{CreateFirewallRuleRequest, FirewallRuleTarget, RuleAction};
+    use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::FWP_E_ALREADY_EXISTS;
+
+    /// Only one session at a time may use the real session key.
+    static REAL_SESSION: Mutex<()> = Mutex::new(());
 
     #[test]
     fn app_id_resolves_existing_executables_only() {
@@ -514,11 +709,143 @@ mod tests {
         assert!(EngineHandle::open(key, FWPM_SESSION_FLAG_DYNAMIC).is_ok());
     }
 
+    #[test]
+    fn drop_event_is_decoded() {
+        let exe = std::env::current_exe().unwrap();
+        let app = app_id(exe.to_str().unwrap()).unwrap();
+        let mut drop = FWPM_NET_EVENT_CLASSIFY_DROP2 {
+            filterId: 42,
+            ..Default::default()
+        };
+        let mut event = FWPM_NET_EVENT2 {
+            r#type: FWPM_NET_EVENT_TYPE_CLASSIFY_DROP,
+            Anonymous: FWPM_NET_EVENT2_0 {
+                classifyDrop: &mut drop,
+            },
+            ..Default::default()
+        };
+        let header = &mut event.header;
+        header.flags = FWPM_NET_EVENT_FLAG_IP_VERSION_SET
+            | FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET
+            | FWPM_NET_EVENT_FLAG_LOCAL_ADDR_SET
+            | FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET
+            | FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET
+            | FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET
+            | FWPM_NET_EVENT_FLAG_APP_ID_SET;
+        header.ipVersion = FWP_IP_VERSION_V4;
+        header.ipProtocol = 6;
+        header.Anonymous1.localAddrV4 = 0x0A00_0002;
+        header.Anonymous2.remoteAddrV4 = 0xCB00_7107;
+        (header.localPort, header.remotePort) = (50_000, 443);
+        // SAFETY: `app` holds a live allocation, which outlives `event`.
+        header.appId = unsafe { *app.0 };
+
+        // SAFETY: flags, tag and pointers were set consistently above.
+        let (filter_id, blocked) = unsafe { parse_drop(&event) }.unwrap();
+        assert_eq!((filter_id, blocked.protocol), (42, Protocol::Tcp));
+        assert_eq!(blocked.local, "10.0.0.2:50000".parse().unwrap());
+        assert_eq!(blocked.remote, "203.0.113.7:443".parse().unwrap());
+        let path = blocked.exe_path;
+        assert!(path.starts_with(r"\device\"), "{path}");
+        let resolved = crate::engine::win32_path(&path);
+        assert!(resolved.eq_ignore_ascii_case(exe.to_str().unwrap()));
+        assert_eq!(crate::engine::win32_path("System"), "System");
+
+        event.header.ipVersion = FWP_IP_VERSION_V6;
+        event.header.ipProtocol = 58;
+        let ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        event.header.Anonymous2.remoteAddrV6.byteArray16 = ip.octets();
+        event.header.flags &= !FWPM_NET_EVENT_FLAG_APP_ID_SET;
+        // SAFETY: as above.
+        let (_, ping) = unsafe { parse_drop(&event) }.unwrap();
+        assert_eq!(ping.remote, SocketAddr::new(ip.into(), 0));
+        assert_eq!(
+            (ping.protocol, ping.exe_path.as_str()),
+            (Protocol::Icmp, "")
+        );
+
+        event.r#type = FWPM_NET_EVENT_TYPE_IKEEXT_MM_FAILURE;
+        // SAFETY: the tag no longer matches, so the union is not read.
+        assert!(unsafe { parse_drop(&event) }.is_none());
+    }
+
+    /// Cuts the whole machine off the network for a moment; run it like the test below.
+    #[test]
+    #[ignore = "requires Administrator"]
+    fn elevated_default_block_stops_and_reports_unknown_traffic() {
+        let _session = REAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        // Reserved for documentation, so nobody answers.
+        let outside: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let connect = |addr| TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+        let is_blocked = || {
+            let error = connect(outside).unwrap_err();
+            error.kind() == std::io::ErrorKind::PermissionDenied
+        };
+        assert!(!is_blocked(), "something else blocks this program");
+
+        let exe = std::env::current_exe().unwrap();
+        let firewall = AegisFirewall::new(FirewallConfig {
+            is_elevated: true,
+            enabled: true,
+            ask_to_connect_enabled: false,
+            default_outbound_action: RuleAction::Block,
+            rules: Vec::new(),
+        });
+        let status = firewall.enforcement_status();
+        assert!(
+            matches!(status, EnforcementStatus::Active { .. }),
+            "{status:?}"
+        );
+        assert!(is_blocked(), "the default policy had no effect");
+        assert!(connect(local).is_ok(), "loopback must stay open");
+        assert!(
+            "www.iana.org:443".to_socket_addrs().is_ok(),
+            "names must still resolve"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reported = loop {
+            let blocked = firewall.drain_blocked();
+            if let Some(found) = blocked.into_iter().find(|c| c.remote == outside) {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "the drop was not reported");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(reported.direction, Direction::Outbound);
+        assert_eq!(reported.protocol, Protocol::Tcp);
+        assert!(reported
+            .exe_path
+            .eq_ignore_ascii_case(exe.to_str().unwrap()));
+
+        let allow = CreateFirewallRuleRequest {
+            name: "aegis-firewall test".into(),
+            action: RuleAction::Allow,
+            target: FirewallRuleTarget {
+                exe_path: Some(exe.to_str().unwrap().into()),
+                remote_ip: None,
+                remote_cidr: None,
+                domain: None,
+                remote_port: None,
+                protocol: None,
+                direction: None,
+            },
+            priority: Some(0),
+            notes: None,
+            expires_at_ms: None,
+        };
+        firewall.add_rule(allow).unwrap();
+        assert!(!is_blocked(), "a rule must beat the default policy");
+    }
+
     /// Exercises the real filter engine; run from an elevated shell with
     /// `cargo test -p aegis-firewall -- --ignored`. Only affects this test executable.
     #[test]
     #[ignore = "requires Administrator"]
     fn elevated_rules_block_and_release_real_connections() {
+        let _session = REAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
         let v6 = TcpListener::bind("[::1]:0").unwrap();
         let connects = |addr: SocketAddr| {
@@ -547,6 +874,7 @@ mod tests {
                 is_elevated: true,
                 enabled: true,
                 ask_to_connect_enabled: false,
+                default_outbound_action: RuleAction::Allow,
                 rules: Vec::new(),
             })
         };
@@ -564,6 +892,7 @@ mod tests {
             remote: None,
             remote_port: Some(v4.port()),
             protocol: Some(6),
+            except_loopback: false,
         };
         let crashed = EngineHandle::open(GUID::zeroed(), 0).unwrap();
         remove_leftovers(&crashed).unwrap();

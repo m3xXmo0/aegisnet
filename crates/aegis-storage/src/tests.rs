@@ -419,8 +419,11 @@ fn baseline_should_contain_only_external_outbound_contacts() {
     let store = store();
     let mut inbound = connection("in", r"C:\srv.exe", "x.test", "US", 1);
     inbound.direction = Direction::Inbound;
+    let mut blocked = connection("blocked", CHROME, "c.test", "RU", 0);
+    blocked.action = RuleAction::Block;
     store
         .upsert_connections_batch(&[
+            blocked,
             connection("1", CHROME, "a.test", "DE", 1),
             connection("2", CHROME, "b.test", "US", 1),
             connection("3", CURL, "nas", LOCAL_COUNTRY_CODE, 1),

@@ -3,15 +3,18 @@
 use crate::ask_queue::{decision_target, AskQueue};
 use crate::dns::DomainIndex;
 use crate::error::FirewallError;
-use crate::rules::{compile, evaluate, normalize_domain, FilterSpec, StoredRule};
+use crate::rules::{
+    compile, default_block, evaluate, is_essential, normalize_domain, FilterSpec, Flow, StoredRule,
+};
 use crate::FirewallEngine;
 use aegis_types::{
-    AskToConnectDecision, AskToConnectPrompt, ConnectionRecord, CreateFirewallRuleRequest,
-    Direction, FirewallRule, RuleAction,
+    AegisSettings, AskToConnectDecision, AskToConnectPrompt, ConnectionRecord,
+    CreateFirewallRuleRequest, Direction, FirewallRule, Protocol, RuleAction,
 };
 use serde::Serialize;
-use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast;
 
@@ -22,6 +25,10 @@ pub(crate) trait FilterBackend: Send {
     /// Atomically replaces the active filters with `desired`; on error the previous set stays.
     /// Returns the ids of rules whose executable does not exist (yet).
     fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>, FirewallError>;
+
+    /// Connections the active filters have blocked since the previous call, with the device path
+    /// of the program in `exe_path`.
+    fn drain_blocked(&mut self) -> Vec<BlockedConnection>;
 }
 
 pub(crate) type OpenBackend =
@@ -34,6 +41,8 @@ pub struct FirewallConfig {
     pub is_elevated: bool,
     pub enabled: bool,
     pub ask_to_connect_enabled: bool,
+    /// Applies to outbound connections without a matching rule.
+    pub default_outbound_action: RuleAction,
     pub rules: Vec<FirewallRule>,
 }
 
@@ -63,19 +72,31 @@ pub struct Verdict {
     /// `Ask` raises a prompt unless the executable is unknown or the queue is full; the
     /// connection itself is not held back.
     pub action: RuleAction,
-    /// The deciding rule, or `None` if nothing matched.
+    /// The deciding rule, or `None` if the default policy decided.
     pub rule_id: Option<String>,
+}
+
+/// A connection attempt that an AegisNet filter stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BlockedConnection {
+    /// A bare name such as "System" for the kernel, empty if Windows did not tell.
+    pub exe_path: String,
+    pub protocol: Protocol,
+    pub direction: Direction,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
 }
 
 #[derive(Clone)]
 struct Policy {
     enabled: bool,
+    ask_enabled: bool,
+    default_outbound: RuleAction,
     rules: Vec<StoredRule>,
 }
 
 struct State {
     policy: Policy,
-    ask_enabled: bool,
     dns: DomainIndex,
     queue: AskQueue,
     backend: Option<Box<dyn FilterBackend>>,
@@ -87,35 +108,52 @@ struct State {
     skipped: BTreeSet<String>,
 }
 
-impl State {
-    /// The verdict and the index of the deciding rule.
-    fn decide(&self, conn: &ConnectionRecord, now: i64) -> (Verdict, Option<usize>) {
-        let rules = &self.policy.rules;
-        let rule = if self.policy.enabled {
-            evaluate(rules, &conn.into(), &self.dns, now)
+struct Decision {
+    verdict: Verdict,
+    /// Index of the deciding rule.
+    rule: Option<usize>,
+    /// Whether the user is to be asked. With a default policy of "block" the connection stays
+    /// blocked until the answer.
+    ask: bool,
+}
+
+impl Policy {
+    fn decide(&self, flow: &Flow, dns: &DomainIndex, now: i64) -> Decision {
+        let rule = if self.enabled {
+            evaluate(&self.rules, flow, dns, now)
         } else {
             None
         };
-        let asks = self.policy.enabled
-            && self.ask_enabled
-            && conn.direction == Direction::Outbound
-            && !is_own_machine(&conn.remote_ip);
-        let action = match rule {
-            Some(index) => rules[index].rule.action,
-            None if asks => RuleAction::Ask,
-            None => RuleAction::Allow,
+        let (action, ask) = match rule {
+            Some(index) => {
+                let action = self.rules[index].rule.action;
+                (action, action == RuleAction::Ask)
+            }
+            None if !self.enabled || !flow.leaves_machine() => (RuleAction::Allow, false),
+            None => match self.default_outbound {
+                RuleAction::Block if is_essential(flow) => (RuleAction::Allow, false),
+                RuleAction::Block => (RuleAction::Block, self.ask_enabled),
+                RuleAction::Allow if !self.ask_enabled => (RuleAction::Allow, false),
+                RuleAction::Allow | RuleAction::Ask => (RuleAction::Ask, true),
+            },
         };
-        let rule_id = rule.map(|index| rules[index].rule.id.clone());
-        (Verdict { action, rule_id }, rule)
+        let rule_id = rule.map(|index| self.rules[index].rule.id.clone());
+        Decision {
+            verdict: Verdict { action, rule_id },
+            rule,
+            ask,
+        }
     }
 }
 
-/// Loopback traffic, or a bound UDP socket without a peer: nothing to ask the user about.
-fn is_own_machine(ip: &str) -> bool {
-    ip.parse::<IpAddr>().is_ok_and(|ip| {
-        let ip = ip.to_canonical();
-        ip.is_loopback() || ip.is_unspecified()
-    })
+impl State {
+    /// Drops prompts that the policy would not raise any more.
+    fn settle_prompts(&mut self, now: i64) {
+        let Self {
+            policy, dns, queue, ..
+        } = self;
+        queue.retain(|prompt| policy.decide(&prompt.into(), dns, now).ask);
+    }
 }
 
 /// User-mode WFP firewall. Dropping it ends enforcement and removes all of its filters.
@@ -167,9 +205,10 @@ impl AegisFirewall {
             state: Mutex::new(State {
                 policy: Policy {
                     enabled: config.enabled,
+                    ask_enabled: config.ask_to_connect_enabled,
+                    default_outbound: config.default_outbound_action,
                     rules,
                 },
-                ask_enabled: config.ask_to_connect_enabled,
                 dns: DomainIndex::default(),
                 queue: AskQueue::new(),
                 backend: None,
@@ -205,7 +244,10 @@ impl AegisFirewall {
             state.skipped.clear();
             return Ok(());
         }
-        let desired = compile(&state.policy.rules, &state.dns, now);
+        let mut desired = compile(&state.policy.rules, &state.dns, now);
+        if state.policy.default_outbound == RuleAction::Block {
+            desired.extend_from_slice(default_block());
+        }
         let mut reopened = false;
         loop {
             let backend = match &mut state.backend {
@@ -260,15 +302,7 @@ impl AegisFirewall {
             }
             return Err(error);
         }
-        // Drop prompts that the new policy already answers.
-        let State {
-            policy, dns, queue, ..
-        } = state;
-        queue.retain(|prompt| {
-            policy.enabled
-                && evaluate(&policy.rules, &prompt.into(), dns, now)
-                    .is_none_or(|i| policy.rules[i].rule.action == RuleAction::Ask)
-        });
+        state.settle_prompts(now);
         Ok(result)
     }
 
@@ -288,17 +322,33 @@ impl AegisFirewall {
         }
     }
 
-    pub fn ask_to_connect_enabled(&self) -> bool {
-        self.lock().ask_enabled
+    /// Takes over the firewall's part of the settings, or nothing if the filter engine rejects it.
+    pub fn apply_settings(&self, settings: &AegisSettings) -> Result<(), FirewallError> {
+        self.update(&mut self.lock(), |policy| {
+            policy.enabled = settings.firewall_enabled;
+            policy.ask_enabled = settings.ask_to_connect_enabled;
+            policy.default_outbound = settings.default_outbound_action;
+            Ok(())
+        })
     }
 
-    /// Turning this off discards pending prompts.
-    pub fn set_ask_to_connect_enabled(&self, enabled: bool) {
-        let mut state = self.lock();
-        state.ask_enabled = enabled;
-        if !enabled {
-            state.queue.retain(|_| false);
+    /// Connections that AegisNet has blocked since the previous call, repeated attempts included.
+    /// They never show up in telemetry, which only sees traffic that got through.
+    pub fn drain_blocked(&self) -> Vec<BlockedConnection> {
+        let mut blocked = match &mut self.lock().backend {
+            Some(backend) => backend.drain_blocked(),
+            None => Vec::new(),
+        };
+        // The state is unlocked again, because this opens files.
+        let mut paths = HashMap::new();
+        for connection in &mut blocked {
+            let device_path = std::mem::take(&mut connection.exe_path);
+            let path = paths
+                .entry(device_path)
+                .or_insert_with_key(|path| win32_path(path));
+            connection.exe_path.clone_from(path);
         }
+        blocked
     }
 
     /// Receives every new prompt once, for forwarding as `events::ASK_TO_CONNECT`. A receiver
@@ -313,19 +363,21 @@ impl AegisFirewall {
     pub fn observe_connection(&self, conn: &ConnectionRecord) -> Verdict {
         let mut state = self.lock();
         let now = now_ms();
-        let (verdict, rule) = state.decide(conn, now);
-        if let Some(index) = rule {
+        let decision = state.policy.decide(&conn.into(), &state.dns, now);
+        if let Some(index) = decision.rule {
             state.policy.rules[index].rule.hit_count += 1;
         }
-        if verdict.action == RuleAction::Ask {
+        if decision.ask {
             state.queue.enqueue(conn, now);
         }
-        verdict
+        decision.verdict
     }
 
     /// What the current policy says about a connection, without counting a hit or asking.
     pub fn verdict(&self, conn: &ConnectionRecord) -> Verdict {
-        self.lock().decide(conn, now_ms()).0
+        let state = self.lock();
+        let decision = state.policy.decide(&conn.into(), &state.dns, now_ms());
+        decision.verdict
     }
 
     /// Feeds a DNS answer from the telemetry engine; extends the filters of rules for `domain`.
@@ -347,6 +399,19 @@ impl AegisFirewall {
     /// WFP session. Call periodically, e.g. every 10 seconds.
     pub fn maintain(&self) -> Result<(), FirewallError> {
         self.sync(&mut self.lock(), now_ms())
+    }
+}
+
+/// WFP names programs by device path in lower case. Windows knows the usual path and spelling.
+pub(crate) fn win32_path(device_path: &str) -> String {
+    let path = std::fs::canonicalize(format!(r"\\?\GLOBALROOT{device_path}"));
+    match path.as_deref().ok().and_then(Path::to_str) {
+        Some(path) => match path.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+        },
+        // Not a file ("System"), or deleted since.
+        None => device_path.to_owned(),
     }
 }
 

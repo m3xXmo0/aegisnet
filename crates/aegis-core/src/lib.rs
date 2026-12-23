@@ -36,6 +36,10 @@ pub trait TelemetryEngine: Send + Sync {
     fn latest_sample(&self) -> Option<ThroughputSample>;
     fn resolve_geo(&self, ip: &str) -> Option<GeoInfo>;
     fn resolve_process(&self, pid: u32) -> Option<ProcessInfo>;
+    /// Describes a program by its path alone, for callers without a PID. The PID is 0.
+    fn describe_program(&self, exe_path: &str) -> ProcessInfo;
+    /// The name that DNS last answered with `ip`.
+    fn resolve_domain(&self, ip: &str) -> Option<String>;
     fn update_settings(&self, settings: AegisSettings);
     fn drain_alerts(&self) -> Vec<AnomalyAlert>;
 }

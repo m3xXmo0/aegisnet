@@ -88,6 +88,18 @@ impl ProcessResolver {
         Some(info)
     }
 
+    /// Describes a program by its path, or by a bare name such as "System", without a PID.
+    pub fn describe_program(&self, exe_path: &str) -> ProcessInfo {
+        match exe_path {
+            "" => ProcessInfo {
+                name: "Unknown program".to_owned(),
+                ..self.describe(0, String::new())
+            },
+            "System" => kernel_process(0, exe_path),
+            _ => self.describe(0, exe_path.to_owned()),
+        }
+    }
+
     fn describe(&self, pid: u32, path: String) -> ProcessInfo {
         let signature = self.signature(&path);
         ProcessInfo {
@@ -246,6 +258,16 @@ mod tests {
             assert_eq!((info.name.as_str(), info.is_signed), (name, true));
             assert!(!has_known_image(&info));
         }
+    }
+
+    #[test]
+    fn programs_are_described_without_a_pid() {
+        let resolver = ProcessResolver::default();
+        let own = resolver.resolve(std::process::id()).unwrap();
+        let described = resolver.describe_program(&own.exe_path);
+        assert_eq!(described, ProcessInfo { pid: 0, ..own });
+        assert!(resolver.describe_program("System").is_signed);
+        assert_eq!(resolver.describe_program("").name, "Unknown program");
     }
 
     #[test]

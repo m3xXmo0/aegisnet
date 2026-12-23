@@ -57,6 +57,12 @@ impl TelemetryEngine for FakeTelemetry {
     fn resolve_process(&self, _: u32) -> Option<ProcessInfo> {
         None
     }
+    fn describe_program(&self, _: &str) -> ProcessInfo {
+        unreachable!("an unenforced firewall blocks nothing")
+    }
+    fn resolve_domain(&self, _: &str) -> Option<String> {
+        None
+    }
     fn update_settings(&self, _: AegisSettings) {}
     fn drain_alerts(&self) -> Vec<AnomalyAlert> {
         std::mem::take(&mut self.0.lock().unwrap().alerts)
@@ -74,6 +80,7 @@ fn service() -> (AppState, Arc<Mutex<Feed>>) {
         is_elevated: false,
         enabled: true,
         ask_to_connect_enabled: true,
+        default_outbound_action: RuleAction::Allow,
         rules: Vec::new(),
     });
     let store = AegisStore::open_in_memory().unwrap();
@@ -259,15 +266,25 @@ fn unenforced_block_rule_counts_hits_but_claims_no_block() {
 }
 
 #[test]
-fn unsupported_default_policy_is_refused() {
-    let (state, _) = service();
-    let before = state.settings();
-    let result = state.change_settings(|s| {
-        s.firewall_enabled = false;
-        s.default_outbound_action = RuleAction::Block;
-    });
-    assert!(result.is_err());
-    assert_eq!(state.settings(), before);
+fn default_policy_reaches_the_firewall() {
+    let (state, feed) = service();
+    state
+        .change_settings(|s| {
+            s.ask_to_connect_enabled = false;
+            s.default_outbound_action = RuleAction::Ask;
+        })
+        .unwrap();
+    feed.lock().unwrap().connections = vec![connection("a", "203.0.113.7")];
+    let tick = state.tick();
+    assert_eq!(tick.connections[0].action, RuleAction::Ask);
+    assert_eq!(tick.prompts.len(), 1);
+
+    state
+        .change_settings(|s| s.default_outbound_action = RuleAction::Block)
+        .unwrap();
+    let tick = state.tick();
+    let action = tick.connections[0].action;
+    assert_eq!(action, RuleAction::Allow, "unenforced, so it gets through");
 }
 
 #[test]
@@ -279,7 +296,10 @@ fn rules_and_settings_survive_a_restart() {
     first.toggle_rule(&rule.id, false).unwrap();
     first.delete_rule(&dropped.id).unwrap();
     first
-        .change_settings(|s| s.ask_to_connect_enabled = true)
+        .change_settings(|s| {
+            s.ask_to_connect_enabled = true;
+            s.default_outbound_action = RuleAction::Block;
+        })
         .unwrap();
     first.shutdown();
     assert!(first.settings().firewall_enabled, "shutdown is no setting");
@@ -295,6 +315,7 @@ fn rules_and_settings_survive_a_restart() {
     assert_eq!(rules[0].id, rule.id);
     let settings = second.settings();
     assert!(settings.firewall_enabled && settings.ask_to_connect_enabled);
+    assert_eq!(settings.default_outbound_action, RuleAction::Block);
     assert!(!second.connections(&all()).unwrap()[0].is_active);
 }
 

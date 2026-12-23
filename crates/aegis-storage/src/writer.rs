@@ -289,7 +289,9 @@ fn add_to_rollups(conn: &Connection, delta: &RollupDelta) -> Result<()> {
 fn remember_app(conn: &Connection, record: &ConnectionRecord) -> Result<()> {
     let process = &record.process;
     let country = record.geo.as_ref().map(|g| g.country_code.as_str());
-    let external = record.direction == Direction::Outbound && country != Some(LOCAL_COUNTRY_CODE);
+    let external = record.direction == Direction::Outbound
+        && country != Some(LOCAL_COUNTRY_CODE)
+        && record.action != RuleAction::Block;
     conn.prepare_cached(
         "INSERT INTO known_apps VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(exe_path) DO UPDATE SET

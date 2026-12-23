@@ -124,6 +124,14 @@ impl TelemetryEngine for WindowsTelemetryEngine {
         self.shared.processes.resolve(pid)
     }
 
+    fn describe_program(&self, exe_path: &str) -> ProcessInfo {
+        self.shared.processes.describe_program(exe_path)
+    }
+
+    fn resolve_domain(&self, ip: &str) -> Option<String> {
+        self.shared.dns.lookup(ip.parse().ok()?)
+    }
+
     fn update_settings(&self, settings: AegisSettings) {
         self.shared.geo.configure(settings.geoip_db_path.as_deref());
         lock(&self.shared.anomalies).update_settings(settings);
