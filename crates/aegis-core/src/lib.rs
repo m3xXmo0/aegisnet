@@ -2,10 +2,27 @@
 //!
 //! Owned by: Claude Code (Opus 5.6) — see `TASK_OPUS_CORE.md`.
 
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
 use aegis_types::{
     AegisSettings, AnomalyAlert, ConnectionRecord, GeoInfo, ProcessInfo, ThroughputSample,
 };
 use anyhow::Result;
+
+pub mod anomaly;
+mod authenticode;
+pub mod collector;
+pub mod dns;
+mod elevation;
+mod engine;
+pub mod flow_table;
+pub mod geoip;
+mod handle;
+pub mod iphelper;
+pub mod process;
+
+pub use elevation::is_process_elevated;
+pub use engine::WindowsTelemetryEngine;
 
 /// Trait representing the live Windows telemetry engine (ETW + IP Helper + DNS + GeoIP + Anomalies).
 #[async_trait::async_trait]
@@ -13,6 +30,8 @@ pub trait TelemetryEngine: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     fn is_elevated(&self) -> bool;
+    /// Active connections plus those closed within the last minute (`is_active: false`), so that
+    /// callers see final byte counts.
     fn active_connections(&self) -> Vec<ConnectionRecord>;
     fn latest_sample(&self) -> Option<ThroughputSample>;
     fn resolve_geo(&self, ip: &str) -> Option<GeoInfo>;
@@ -21,8 +40,17 @@ pub trait TelemetryEngine: Send + Sync {
     fn drain_alerts(&self) -> Vec<AnomalyAlert>;
 }
 
-/// Placeholder helper checking whether the current process has Administrator privileges.
-/// Opus 5.6: replace with proper Win32 `OpenProcessToken` + `GetTokenInformation(TokenElevation)`.
-pub fn is_process_elevated() -> bool {
-    false
+// A panic elsewhere must not take telemetry down with it, and no critical section in this crate
+// leaves its data half-updated, so poisoning is ignored.
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }

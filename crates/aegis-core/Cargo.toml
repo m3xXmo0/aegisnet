@@ -15,16 +15,23 @@ tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 async-trait = "0.1"
+maxminddb = "0.34"
+lru = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
-    "Win32_System_ProcessStatus",
+    "Win32_System_Time",
     "Win32_Security",
     "Win32_Security_WinTrust",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
 ] }
