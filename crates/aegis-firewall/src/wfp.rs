@@ -4,18 +4,20 @@
 //! even if the process crashes. AegisNet therefore can never leave a machine without network,
 //! and in return enforces rules only while it is running.
 
-use crate::engine::{BlockedConnection, FilterBackend};
+use crate::engine::{BlockedConnection, FilterBackend, SkipReason};
 use crate::error::FirewallError;
 use crate::rules::{v4_mask, FilterSpec};
 use aegis_types::{Direction, Protocol};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::time::{Duration, Instant};
 use windows::core::{w, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
+    FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
@@ -33,6 +35,8 @@ const SUBLAYER_WEIGHT: u16 = 0xF000;
 const TXN_TIMEOUT_MS: u32 = 5_000;
 /// Further drops are lost if nobody collects them. Other firewalls' drops count too.
 const MAX_QUEUED_DROPS: usize = 4096;
+/// WFP reports drops with a delay, so a deleted filter is remembered for this long.
+const DROP_DELIVERY: Duration = Duration::from_secs(30);
 
 const LAYERS: [GUID; 4] = [
     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -520,11 +524,12 @@ unsafe fn parse_drop(event: &FWPM_NET_EVENT2) -> Option<NetDrop> {
                 Ipv4Addr::from(header.Anonymous2.remoteAddrV4).into(),
             )
         },
-        // SAFETY: as above; IPv6 addresses are plain byte arrays.
+        // SAFETY: as above; IPv6 addresses are plain byte arrays. Those of dual-stack sockets may
+        // be mapped IPv4 addresses.
         FWP_IP_VERSION_V6 => unsafe {
             (
-                Ipv6Addr::from(header.Anonymous1.localAddrV6.byteArray16).into(),
-                Ipv6Addr::from(header.Anonymous2.remoteAddrV6.byteArray16).into(),
+                Ipv6Addr::from(header.Anonymous1.localAddrV6.byteArray16).to_canonical(),
+                Ipv6Addr::from(header.Anonymous2.remoteAddrV6.byteArray16).to_canonical(),
             )
         },
         _ => return None,
@@ -571,10 +576,76 @@ unsafe fn parse_drop(event: &FWPM_NET_EVENT2) -> Option<NetDrop> {
     Some((drop.filterId, connection))
 }
 
+/// The AegisNet filters by the ids that drops refer to.
+#[derive(Default)]
+struct FilterLog {
+    applied: HashMap<FilterSpec, u64>,
+    /// Deleted filters whose drops may still be on their way, and since when.
+    retired: HashMap<u64, (Direction, Instant)>,
+}
+
+impl FilterLog {
+    /// Follows a committed transaction that deleted all filters but `wanted` and made `added`.
+    fn replace(
+        &mut self,
+        wanted: &HashSet<&FilterSpec>,
+        added: Vec<(FilterSpec, u64)>,
+        now: Instant,
+    ) {
+        self.applied.retain(|spec, id| {
+            let keep = wanted.contains(spec);
+            if !keep {
+                self.retired.insert(*id, (spec.direction, now));
+            }
+            keep
+        });
+        self.applied.extend(added);
+    }
+
+    /// Picks the drops that AegisNet filters caused.
+    fn own_drops(
+        &mut self,
+        drops: impl Iterator<Item = NetDrop>,
+        now: Instant,
+    ) -> Vec<BlockedConnection> {
+        let retired = self.retired.iter().map(|(id, (d, _))| (*id, *d));
+        let applied = self.applied.iter().map(|(spec, id)| (*id, spec.direction));
+        let own: HashMap<u64, Direction> = retired.chain(applied).collect();
+        let blocked = drops
+            .filter_map(|(filter_id, connection)| {
+                let direction = *own.get(&filter_id)?;
+                Some(BlockedConnection {
+                    direction,
+                    ..connection
+                })
+            })
+            .collect();
+        // Only now: the drops above may have waited here for longer than WFP took.
+        self.retired
+            .retain(|_, (_, since)| now.duration_since(*since) < DROP_DELIVERY);
+        blocked
+    }
+}
+
+/// Why a rule is skipped whose executable has no app id.
+fn skip_reason(error: &FirewallError) -> SkipReason {
+    const FILE_NOT_FOUND: u32 = ERROR_FILE_NOT_FOUND.0;
+    const PATH_NOT_FOUND: u32 = ERROR_PATH_NOT_FOUND.0;
+    match error {
+        FirewallError::Wfp {
+            code: FILE_NOT_FOUND | PATH_NOT_FOUND,
+            ..
+        } => SkipReason::ExecutableNotFound,
+        error => SkipReason::ExecutableUnavailable {
+            message: error.to_string(),
+        },
+    }
+}
+
 /// An elevated WFP session holding the AegisNet provider, sublayer and filters.
 pub(crate) struct WfpSession {
     engine: EngineHandle,
-    applied: HashMap<FilterSpec, u64>,
+    filters: FilterLog,
     /// `None` if drops cannot be observed. Filters work without it.
     drops: Option<DropMonitor>,
 }
@@ -593,68 +664,51 @@ impl WfpSession {
         tracing::info!("WFP session opened");
         Ok(Self {
             engine,
-            applied: HashMap::new(),
+            filters: FilterLog::default(),
             drops,
         })
     }
 }
 
 impl FilterBackend for WfpSession {
-    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>> {
-        let mut skipped = BTreeSet::new();
-        let mut app_ids: HashMap<&str, Option<FwpmBox<FWP_BYTE_BLOB>>> = HashMap::new();
+    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeMap<String, SkipReason>> {
+        let mut skipped = BTreeMap::new();
+        let mut app_ids: HashMap<&str, Result<FwpmBox<FWP_BYTE_BLOB>>> = HashMap::new();
+        let applied = &self.filters.applied;
         let wanted: HashSet<&FilterSpec> = desired.iter().collect();
         let mut added = Vec::new();
 
         // Opened even without changes: this is what detects a session lost in the meantime.
         let transaction = Transaction::begin(&self.engine)?;
-        for (spec, id) in &self.applied {
+        for (spec, id) in applied {
             if !wanted.contains(spec) {
                 delete_filter(&self.engine, *id)?;
             }
         }
-        for spec in desired.iter().filter(|s| !self.applied.contains_key(s)) {
+        for spec in desired.iter().filter(|s| !applied.contains_key(s)) {
             let app_id = match spec.exe_path.as_deref() {
-                Some(path) => {
-                    let resolved = app_ids.entry(path).or_insert_with(|| {
-                        app_id(path)
-                            .inspect_err(|error| tracing::debug!(path, %error, "no app id"))
-                            .ok()
-                    });
-                    if resolved.is_none() {
-                        // Adding the filter without the app condition would hit every program.
-                        skipped.insert(spec.rule_id.clone());
+                Some(path) => match app_ids.entry(path).or_insert_with(|| app_id(path)) {
+                    Ok(app_id) => Some(&*app_id),
+                    // Adding the filter without the app condition would hit every program.
+                    Err(error) => {
+                        skipped.insert(spec.rule_id.clone(), skip_reason(error));
                         continue;
                     }
-                    resolved.as_ref()
-                }
+                },
                 None => None,
             };
             added.push((spec.clone(), add_filter(&self.engine, spec, app_id)?));
         }
         transaction.commit()?;
 
-        self.applied.retain(|spec, _| wanted.contains(spec));
-        self.applied.extend(added);
+        self.filters.replace(&wanted, added, Instant::now());
         Ok(skipped)
     }
 
     fn drain_blocked(&mut self) -> Vec<BlockedConnection> {
-        let Some(monitor) = &self.drops else {
-            return Vec::new();
-        };
-        let filters = self.applied.iter();
-        let own: HashMap<u64, Direction> = filters.map(|(s, id)| (*id, s.direction)).collect();
-        let drops = monitor.received.try_iter();
-        drops
-            .filter_map(|(filter_id, connection)| {
-                let direction = *own.get(&filter_id)?;
-                Some(BlockedConnection {
-                    direction,
-                    ..connection
-                })
-            })
-            .collect()
+        let monitor = self.drops.iter();
+        let drops = monitor.flat_map(|monitor| monitor.received.try_iter());
+        self.filters.own_drops(drops, Instant::now())
     }
 }
 
@@ -664,12 +718,73 @@ mod tests {
     use crate::{AegisFirewall, EnforcementStatus, FirewallConfig, FirewallEngine};
     use aegis_types::{CreateFirewallRuleRequest, FirewallRuleTarget, RuleAction};
     use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+    use std::os::windows::io::AsRawSocket;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::FWP_E_ALREADY_EXISTS;
+    use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IPV6, IPV6_V6ONLY, SOCKET};
 
     /// Only one session at a time may use the real session key.
     static REAL_SESSION: Mutex<()> = Mutex::new(());
+
+    /// A TCP rule for the outbound connections of this test executable.
+    fn request(
+        action: RuleAction,
+        priority: u16,
+        cidr: Option<&str>,
+        port: Option<u16>,
+    ) -> CreateFirewallRuleRequest {
+        CreateFirewallRuleRequest {
+            name: "aegis-firewall test".into(),
+            action,
+            target: FirewallRuleTarget {
+                exe_path: Some(std::env::current_exe().unwrap().to_str().unwrap().into()),
+                remote_ip: None,
+                remote_cidr: cidr.map(Into::into),
+                domain: None,
+                remote_port: port,
+                protocol: Some(Protocol::Tcp),
+                direction: Some(Direction::Outbound),
+            },
+            priority: Some(priority),
+            notes: None,
+            expires_at_ms: None,
+        }
+    }
+
+    fn start() -> AegisFirewall {
+        AegisFirewall::new(FirewallConfig {
+            is_elevated: true,
+            enabled: true,
+            ask_to_connect_enabled: false,
+            default_outbound_action: RuleAction::Allow,
+            rules: Vec::new(),
+        })
+    }
+
+    /// Connects to IPv4 loopback the way programs with one socket for both families do.
+    fn connects_dual_stack(port: u16) -> bool {
+        let socket = tokio::net::TcpSocket::new_v6().unwrap();
+        // SAFETY: `socket` keeps the handle open during the call, which only reads the four
+        // bytes of the option value.
+        let code = unsafe {
+            setsockopt(
+                SOCKET(socket.as_raw_socket() as usize),
+                IPPROTO_IPV6.0,
+                IPV6_V6ONLY,
+                Some(&0u32.to_ne_bytes()),
+            )
+        };
+        assert_eq!(code, 0, "{}", std::io::Error::last_os_error());
+        let target = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), port);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(500), socket.connect(target)).await
+        });
+        matches!(connected, Ok(Ok(_)))
+    }
 
     #[test]
     fn app_id_resolves_existing_executables_only() {
@@ -679,7 +794,60 @@ mod tests {
         assert!(unsafe { (*blob.0).size } > 0);
 
         let missing = app_id(r"C:\aegisnet\does-not-exist.exe").err().unwrap();
-        assert!(matches!(missing, FirewallError::Wfp { code: 2 | 3, .. }));
+        assert_eq!(skip_reason(&missing), SkipReason::ExecutableNotFound);
+        let denied = check("Op", 5).unwrap_err();
+        let message = denied.to_string();
+        assert_eq!(
+            skip_reason(&denied),
+            SkipReason::ExecutableUnavailable { message }
+        );
+    }
+
+    #[test]
+    fn drops_are_attributed_to_filters_deleted_in_the_meantime() {
+        let filter = |rule_id: &str, direction| FilterSpec {
+            rule_id: rule_id.into(),
+            block: true,
+            weight: 1,
+            direction,
+            ipv6: false,
+            exe_path: None,
+            remote: None,
+            remote_port: None,
+            protocol: None,
+            except_loopback: false,
+        };
+        let drop_by = |filter_id| {
+            let connection = BlockedConnection {
+                exe_path: String::new(),
+                protocol: Protocol::Tcp,
+                direction: Direction::Outbound,
+                local: "10.0.0.2:50000".parse().unwrap(),
+                remote: "203.0.113.7:443".parse().unwrap(),
+            };
+            (filter_id, connection)
+        };
+        let (old, new) = (
+            filter("old", Direction::Inbound),
+            filter("new", Direction::Outbound),
+        );
+        let start = Instant::now();
+        let mut log = FilterLog::default();
+        log.replace(&HashSet::from([&old]), vec![(old.clone(), 1)], start);
+        log.replace(&HashSet::from([&new]), vec![(new.clone(), 2)], start);
+        let mut directions = |ids: &[u64], now| -> Vec<_> {
+            let drops = log.own_drops(ids.iter().copied().map(drop_by), now);
+            drops.iter().map(|c| c.direction).collect()
+        };
+
+        let both = [Direction::Inbound, Direction::Outbound];
+        assert_eq!(directions(&[1, 99, 2], start), both, "99 is not ours");
+        // WFP may still have been holding this one back.
+        assert_eq!(directions(&[1], start), [Direction::Inbound]);
+        // Collected late, but received in time.
+        assert_eq!(directions(&[1], start + DROP_DELIVERY).len(), 1);
+        assert!(directions(&[1], start + DROP_DELIVERY).is_empty());
+        assert_eq!(directions(&[2], start + DROP_DELIVERY).len(), 1);
     }
 
     #[test]
@@ -763,6 +931,12 @@ mod tests {
             (ping.protocol, ping.exe_path.as_str()),
             (Protocol::Icmp, "")
         );
+
+        let mapped: Ipv6Addr = "::ffff:203.0.113.7".parse().unwrap();
+        event.header.Anonymous2.remoteAddrV6.byteArray16 = mapped.octets();
+        // SAFETY: as above.
+        let (_, dual_stack) = unsafe { parse_drop(&event) }.unwrap();
+        assert_eq!(dual_stack.remote, "203.0.113.7:0".parse().unwrap());
 
         event.r#type = FWPM_NET_EVENT_TYPE_IKEEXT_MM_FAILURE;
         // SAFETY: the tag no longer matches, so the union is not read.
@@ -852,32 +1026,6 @@ mod tests {
             TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
         };
         let (v4, v6) = (v4.local_addr().unwrap(), v6.local_addr().unwrap());
-        let request = |action, priority, cidr: Option<&str>, port| CreateFirewallRuleRequest {
-            name: "aegis-firewall test".into(),
-            action,
-            target: FirewallRuleTarget {
-                exe_path: Some(std::env::current_exe().unwrap().to_str().unwrap().into()),
-                remote_ip: None,
-                remote_cidr: cidr.map(Into::into),
-                domain: None,
-                remote_port: port,
-                protocol: Some(Protocol::Tcp),
-                direction: Some(Direction::Outbound),
-            },
-            priority: Some(priority),
-            notes: None,
-            expires_at_ms: None,
-        };
-
-        let start = || {
-            AegisFirewall::new(FirewallConfig {
-                is_elevated: true,
-                enabled: true,
-                ask_to_connect_enabled: false,
-                default_outbound_action: RuleAction::Allow,
-                rules: Vec::new(),
-            })
-        };
 
         // Leave static objects behind, as a run without a dynamic session would.
         let exe = std::env::current_exe().unwrap();
@@ -905,7 +1053,7 @@ mod tests {
         assert_eq!(
             firewall.enforcement_status(),
             EnforcementStatus::Active {
-                skipped_rule_ids: Vec::new()
+                skipped_rules: Vec::new()
             }
         );
         assert!(connects(v4) && connects(v6), "leftover filter survived");
@@ -938,5 +1086,51 @@ mod tests {
 
         drop(firewall);
         assert!(connects(v4) && connects(v6), "filters outlived the session");
+    }
+
+    #[test]
+    #[ignore = "requires Administrator"]
+    fn elevated_drops_are_reported_after_their_rule_is_gone() {
+        let _session = REAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        // Reserved for documentation, so nobody answers.
+        let outside: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let firewall = start();
+        let block = request(RuleAction::Block, 100, Some("203.0.113.0/24"), None);
+        let rule = firewall.add_rule(block).unwrap();
+        let error = TcpStream::connect_timeout(&outside, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        firewall.delete_rule(&rule.id).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !firewall.drain_blocked().iter().any(|c| c.remote == outside) {
+            assert!(Instant::now() < deadline, "the drop was not reported");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Administrator"]
+    fn elevated_ipv4_rules_stop_dual_stack_sockets() {
+        let _session = REAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(
+            connects_dual_stack(port),
+            "something else blocks this program"
+        );
+
+        let firewall = start();
+        let status = firewall.enforcement_status();
+        assert!(
+            matches!(status, EnforcementStatus::Active { .. }),
+            "{status:?}"
+        );
+        for cidr in ["127.0.0.1/32", "127.0.0.0/8", "0.0.0.0/0"] {
+            let block = request(RuleAction::Block, 100, Some(cidr), None);
+            let rule = firewall.add_rule(block).unwrap();
+            assert!(!connects_dual_stack(port), "{cidr} let the socket through");
+            firewall.delete_rule(&rule.id).unwrap();
+            assert!(connects_dual_stack(port), "{cidr} was not lifted");
+        }
     }
 }

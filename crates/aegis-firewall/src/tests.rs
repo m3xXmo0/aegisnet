@@ -1,5 +1,6 @@
 //! Engine and Ask-to-Connect tests against a fake filter backend.
 
+use crate::dns::TTL_MS;
 use crate::engine::{FilterBackend, OpenBackend};
 use crate::rules::FilterSpec;
 use crate::*;
@@ -7,9 +8,11 @@ use aegis_types::{
     AegisSettings, ConnectionRecord, Direction, FirewallRuleTarget, ProcessInfo, Protocol,
     RuleAction,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const APP: &str = r"C:\Apps\App.exe";
 const SESSION_ABORTED: u32 = 0x8032_0010;
@@ -25,6 +28,8 @@ struct Fake {
     open_errors: Vec<u32>,
     opened: usize,
     syncs: usize,
+    /// Holds the next sync up until a message arrives.
+    stall: Option<mpsc::Receiver<()>>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -40,9 +45,19 @@ fn wfp_error(code: u32) -> FirewallError {
 }
 
 impl FilterBackend for FakeBackend {
-    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>, FirewallError> {
+    fn sync(
+        &mut self,
+        desired: &[FilterSpec],
+    ) -> Result<BTreeMap<String, SkipReason>, FirewallError> {
+        let stall = {
+            let mut fake = self.0.lock().unwrap();
+            fake.syncs += 1;
+            fake.stall.take()
+        };
+        if let Some(stall) = stall {
+            let _ = stall.recv_timeout(Duration::from_secs(2));
+        }
         let mut fake = self.0.lock().unwrap();
-        fake.syncs += 1;
         if let Some(code) = fake.sync_errors.pop() {
             return Err(wfp_error(code));
         }
@@ -51,7 +66,8 @@ impl FilterBackend for FakeBackend {
             .cloned()
             .partition::<Vec<_>, _>(|s| s.exe_path.is_some() && s.exe_path == fake.missing_exe);
         fake.filters = active;
-        Ok(skipped.into_iter().map(|s| s.rule_id).collect())
+        let missing = |s: FilterSpec| (s.rule_id, SkipReason::ExecutableNotFound);
+        Ok(skipped.into_iter().map(missing).collect())
     }
 
     fn drain_blocked(&mut self) -> Vec<BlockedConnection> {
@@ -61,7 +77,9 @@ impl FilterBackend for FakeBackend {
 
 impl Drop for FakeBackend {
     fn drop(&mut self) {
-        self.0.lock().unwrap().filters.clear();
+        let mut fake = self.0.lock().unwrap();
+        fake.filters.clear();
+        fake.blocked.clear();
     }
 }
 
@@ -95,6 +113,33 @@ fn start() -> (AegisFirewall, Shared) {
 
 fn filters(fake: &Shared) -> usize {
     fake.lock().unwrap().filters.len()
+}
+
+fn syncs(fake: &Shared) -> usize {
+    fake.lock().unwrap().syncs
+}
+
+/// Waits for the thread that applies DNS answers.
+fn eventually(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn skipped(rules: &[(&str, SkipReason)]) -> EnforcementStatus {
+    let rules = rules.iter().map(|(rule_id, reason)| SkippedRule {
+        rule_id: rule_id.to_string(),
+        reason: reason.clone(),
+    });
+    EnforcementStatus::Active {
+        skipped_rules: rules.collect(),
+    }
 }
 
 fn target() -> FirewallRuleTarget {
@@ -342,32 +387,49 @@ fn invalid_stored_and_missing_executables_are_reported_not_fatal() {
     };
     let rules = vec![invalid, saved_rule("missing", app())];
     let (firewall, fake) = start_with(config(rules), fake);
-    let skipped = |ids: &[&str]| EnforcementStatus::Active {
-        skipped_rule_ids: ids.iter().map(|id| id.to_string()).collect(),
-    };
+    let message = "invalid firewall rule: \"nonsense\" is not a CIDR range".into();
+    let invalid = ("invalid", SkipReason::Invalid { message });
     assert_eq!(
         firewall.enforcement_status(),
-        skipped(&["invalid", "missing"])
+        skipped(&[invalid.clone(), ("missing", SkipReason::ExecutableNotFound)])
     );
 
     fake.lock().unwrap().missing_exe = None;
     firewall.maintain().unwrap();
-    assert_eq!(firewall.enforcement_status(), skipped(&["invalid"]));
+    assert_eq!(firewall.enforcement_status(), skipped(&[invalid]));
     assert_eq!(filters(&fake), 2);
 }
 
 #[test]
-fn expired_rules_lose_their_filters_on_maintain() {
+fn expired_rules_lose_their_filters_and_are_marked_on_maintain() {
     let (firewall, fake) = start();
+    let end = now_ms() + 60_000;
     let mut req = request(RuleAction::Block, app());
-    req.expires_at_ms = Some(chrono::Utc::now().timestamp_millis() + 300);
-    firewall.add_rule(req).unwrap();
+    req.expires_at_ms = Some(end);
+    let rule = firewall.add_rule(req).unwrap();
+    firewall.maintain_at(end - 1).unwrap();
     assert_eq!(filters(&fake), 2);
+    assert_eq!(firewall.enforcement_status(), skipped(&[]));
 
-    std::thread::sleep(std::time::Duration::from_millis(350));
-    firewall.maintain().unwrap();
+    firewall.maintain_at(end).unwrap();
     assert_eq!(filters(&fake), 0);
-    assert_eq!(firewall.list_rules().len(), 1);
+    let expired = skipped(&[(&rule.id, SkipReason::Expired)]);
+    assert_eq!(firewall.enforcement_status(), expired);
+    // It can still be looked at, extended or deleted.
+    assert_eq!(firewall.list_rules(), std::slice::from_ref(&rule));
+    firewall.delete_rule(&rule.id).unwrap();
+    assert_eq!(firewall.enforcement_status(), skipped(&[]));
+}
+
+#[test]
+fn expired_rules_that_are_switched_off_are_not_reported() {
+    let mut rule = saved_rule("r", app());
+    rule.expires_at_ms = Some(1);
+    let (firewall, _) = start_with(config(vec![rule]), Fake::default());
+    let expired = skipped(&[("r", SkipReason::Expired)]);
+    assert_eq!(firewall.enforcement_status(), expired);
+    firewall.toggle_rule("r", false).unwrap();
+    assert_eq!(firewall.enforcement_status(), skipped(&[]));
 }
 
 #[test]
@@ -488,6 +550,28 @@ fn blocked_connections_are_handed_over_once() {
     assert!(firewall.drain_blocked().is_empty());
 }
 
+#[test]
+fn blocked_connections_survive_the_end_of_their_session() {
+    let (firewall, fake) = start();
+    let blocked = BlockedConnection {
+        exe_path: "System".into(),
+        protocol: Protocol::Tcp,
+        direction: Direction::Outbound,
+        local: "10.0.0.2:50000".parse().unwrap(),
+        remote: "203.0.113.7:443".parse().unwrap(),
+    };
+    fake.lock().unwrap().blocked = vec![blocked.clone()];
+    fake.lock().unwrap().sync_errors = vec![SESSION_ABORTED];
+    firewall.maintain().unwrap();
+    let kept = firewall.drain_blocked();
+    assert_eq!(kept, std::slice::from_ref(&blocked), "lost session");
+
+    fake.lock().unwrap().blocked = vec![blocked.clone()];
+    firewall.set_enabled(false).unwrap();
+    assert_eq!(firewall.drain_blocked(), [blocked], "switched off");
+    assert!(firewall.drain_blocked().is_empty());
+}
+
 // --- Dynamic domain expansion ---
 
 #[test]
@@ -501,11 +585,57 @@ fn dns_answers_extend_domain_rules() {
     firewall
         .on_dns_resolved("ADS.test.", &ips(&["1.1.1.1", "2001:db8::1"]))
         .unwrap();
-    assert_eq!(filters(&fake), 2);
+    // IPv4 addresses take one filter per family.
+    eventually(|| filters(&fake) == 3);
     firewall
         .on_dns_resolved("ads.test", &ips(&["1.1.1.2"]))
         .unwrap();
-    assert_eq!(filters(&fake), 3);
+    eventually(|| filters(&fake) == 5);
+}
+
+#[test]
+fn dns_answers_never_wait_for_the_filter_engine() {
+    let (firewall, fake) = start();
+    firewall
+        .add_rule(request(RuleAction::Block, domain("ads.test")))
+        .unwrap();
+    let before = syncs(&fake);
+    let (release, stall) = mpsc::channel();
+    fake.lock().unwrap().stall = Some(stall);
+    let resolve = |ip| firewall.on_dns_resolved("ads.test", &ips(&[ip])).unwrap();
+
+    resolve("2001:db8::1");
+    eventually(|| syncs(&fake) == before + 1);
+    // The engine is locked now, until the transaction completes.
+    for ip in ["2001:db8::2", "2001:db8::3", "2001:db8::4"] {
+        resolve(ip);
+    }
+    assert_eq!(filters(&fake), 0, "the caller waited for the transaction");
+
+    release.send(()).unwrap();
+    eventually(|| filters(&fake) == 4);
+    assert_eq!(syncs(&fake), before + 2, "queued answers share a sync");
+}
+
+#[test]
+fn expired_dns_answers_lose_their_filters_on_maintain() {
+    let (firewall, fake) = start();
+    firewall
+        .add_rule(request(RuleAction::Block, domain("ads.test")))
+        .unwrap();
+    let answer = ips(&["2001:db8::1"]);
+    let verdict = || firewall.verdict(&connection("2001:db8::1", None)).action;
+    firewall.on_dns_resolved("ads.test", &answer).unwrap();
+    eventually(|| filters(&fake) == 1);
+    let resolved = now_ms();
+    firewall.maintain_at(resolved + TTL_MS / 2).unwrap();
+    assert_eq!((filters(&fake), verdict()), (1, RuleAction::Block));
+
+    firewall.maintain_at(resolved + TTL_MS).unwrap();
+    assert_eq!((filters(&fake), verdict()), (0, RuleAction::Ask));
+
+    firewall.on_dns_resolved("ads.test", &answer).unwrap();
+    eventually(|| filters(&fake) == 1);
 }
 
 #[test]
@@ -517,7 +647,7 @@ fn dns_answers_seen_before_the_rule_are_used() {
     firewall
         .add_rule(request(RuleAction::Block, domain("ads.test")))
         .unwrap();
-    assert_eq!(filters(&fake), 1);
+    eventually(|| filters(&fake) == 2);
 }
 
 #[test]
@@ -528,11 +658,13 @@ fn irrelevant_dns_answers_do_not_touch_wfp() {
         .unwrap();
     let answer = ips(&["1.1.1.1"]);
     firewall.on_dns_resolved("ads.test", &answer).unwrap();
-    let before = fake.lock().unwrap().syncs;
+    eventually(|| filters(&fake) == 2);
+    let before = syncs(&fake);
 
     firewall.on_dns_resolved("ads.test", &answer).unwrap();
     firewall.on_dns_resolved("other.test", &answer).unwrap();
-    assert_eq!(fake.lock().unwrap().syncs, before);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(syncs(&fake), before);
     assert!(firewall.on_dns_resolved("not a name", &answer).is_err());
 }
 
@@ -673,8 +805,8 @@ fn endpoint_answer_covers_only_that_endpoint_and_is_effective_at_once() {
     assert_eq!(rule.target.remote_ip, None);
     assert_eq!(rule.target.remote_port, Some(443));
     assert_eq!(rule.target.protocol, Some(Protocol::Tcp));
-    // No DNS answer was observed, yet the prompted address is filtered.
-    assert_eq!(filters(&fake), 1);
+    // No DNS answer was observed, yet the prompted address is filtered, once per family.
+    assert_eq!(filters(&fake), 2);
     assert_eq!(firewall.pending_prompts().len(), 1);
 
     let elsewhere = firewall.observe_connection(&connection("3.3.3.3", None));
