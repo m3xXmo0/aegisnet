@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { MockEngine } from './mockEngine';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -13,10 +13,21 @@ import {
   type CreateFirewallRuleRequest,
   type FirewallRule,
   type GeoMapNode,
+  type IpcError,
   type OverviewSnapshot,
   type ThroughputSample,
   type TimeRange,
 } from '../types/ipc';
+
+/** Turns the `IpcError` of a rejected command into an `Error` that still carries its `code`. */
+async function invoke<T>(...args: Parameters<typeof tauriInvoke>): Promise<T> {
+  try {
+    return await tauriInvoke<T>(...args);
+  } catch (e) {
+    const { code, message } = (e ?? {}) as Partial<IpcError>;
+    throw code ? Object.assign(new Error(message), { code }) : e;
+  }
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

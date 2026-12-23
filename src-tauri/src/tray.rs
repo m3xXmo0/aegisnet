@@ -8,7 +8,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{App, AppHandle, Manager, Runtime};
 
 use crate::state::AppState;
-use crate::MAIN_WINDOW;
+use crate::{announce_settings, MAIN_WINDOW};
 
 struct Toggles<R: Runtime> {
     firewall: CheckMenuItem<R>,
@@ -91,9 +91,59 @@ fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 
 fn change<R: Runtime>(app: &AppHandle<R>, change: impl FnOnce(&mut AegisSettings)) {
     let state = app.state::<Arc<AppState>>();
-    if let Err(error) = state.change_settings(change) {
-        tracing::error!("changing settings from the tray failed: {error:#}");
+    match state.change_settings(change) {
+        Ok(new) => announce_settings(app, &new),
+        Err(error) => {
+            tracing::error!("changing settings from the tray failed: {error:#}");
+            // Windows has already flipped the check mark.
+            sync(app, &state.settings());
+        }
     }
-    // Windows has already flipped the check mark, so correct it after a failure too.
-    sync(app, &state.settings());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_core::WindowsTelemetryEngine;
+    use aegis_firewall::{AegisFirewall, FirewallConfig};
+    use aegis_storage::AegisStore;
+    use aegis_types::events;
+    use std::sync::Mutex;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri::Listener;
+
+    #[test]
+    fn tray_changes_are_announced_to_the_dashboard() {
+        let settings = AegisSettings::default();
+        let telemetry = WindowsTelemetryEngine::new(settings.clone(), Default::default());
+        let firewall = AegisFirewall::new(FirewallConfig {
+            is_elevated: false,
+            enabled: true,
+            ask_to_connect_enabled: false,
+            default_outbound_action: settings.default_outbound_action,
+            rules: Vec::new(),
+        });
+        let store = AegisStore::open_in_memory().unwrap();
+        let state = AppState::new(store, Box::new(telemetry), Arc::new(firewall), settings);
+        let app = mock_builder()
+            .manage(Arc::new(state))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let announced = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&announced);
+        app.listen_any(events::SETTINGS_CHANGED, move |event| {
+            log.lock().unwrap().push(event.payload().to_owned());
+        });
+
+        change(app.handle(), |s| s.firewall_enabled = false);
+        let expected = AegisSettings {
+            settings_version: 1,
+            firewall_enabled: false,
+            ..Default::default()
+        };
+        let announced = announced.lock().unwrap();
+        assert_eq!(announced.len(), 1);
+        let settings: AegisSettings = serde_json::from_str(&announced[0]).unwrap();
+        assert_eq!(settings, expected);
+    }
 }

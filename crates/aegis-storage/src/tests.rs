@@ -395,6 +395,58 @@ fn settings_should_default_and_persist() {
 }
 
 #[test]
+fn settings_from_before_versions_should_still_load() {
+    let store = store();
+    let mut old = serde_json::to_value(AegisSettings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("settingsVersion");
+    old["historyRetentionDays"] = 7.into();
+    let sql = "INSERT INTO settings VALUES ('aegis_settings', ?1)";
+    store.conn().execute(sql, [old.to_string()]).unwrap();
+    let settings = store.load_settings().unwrap();
+    assert_eq!(
+        (settings.settings_version, settings.history_retention_days),
+        (0, 7)
+    );
+}
+
+#[test]
+fn rule_changes_should_be_saved_together_or_not_at_all() {
+    let store = store();
+    let rules = |list: &[(&str, u16)]| -> Vec<FirewallRule> {
+        let rule = |(id, priority): &(&str, u16)| FirewallRule {
+            created_at_ms: 0,
+            ..rule(id, None, RuleAction::Block, *priority)
+        };
+        list.iter().map(rule).collect()
+    };
+    let saved = || -> Vec<(String, u16)> {
+        let rules = store.list_rules().unwrap();
+        rules.into_iter().map(|r| (r.id, r.priority)).collect()
+    };
+    let before = rules(&[("kept", 3), ("changed", 2), ("deleted", 1)]);
+    store.save_rule_changes(&[], &before).unwrap();
+    // Neither listed before nor after, so none of the change's business.
+    store.save_rule(&rules(&[("other", 9)])[0]).unwrap();
+    store.add_rule_hits("kept", 5).unwrap();
+
+    let after = rules(&[("kept", 3), ("changed", 4), ("new", 1)]);
+    store.save_rule_changes(&before, &after).unwrap();
+    let expected = [("other", 9), ("changed", 4), ("kept", 3), ("new", 1)];
+    let expected = expected.map(|(id, priority)| (id.to_owned(), priority));
+    assert_eq!(saved(), expected);
+    let kept = store.list_rules().unwrap().remove(2);
+    assert_eq!(kept.hit_count, 5, "an unchanged rule is not written");
+
+    let deny = "CREATE TRIGGER deny BEFORE DELETE ON firewall_rules
+                WHEN OLD.id = 'kept' BEGIN SELECT RAISE(ABORT, 'denied'); END";
+    store.conn().execute_batch(deny).unwrap();
+    assert!(store
+        .save_rule_changes(&after, &rules(&[("late", 1)]))
+        .is_err());
+    assert_eq!(saved(), expected);
+}
+
+#[test]
 fn pruning_should_drop_details_but_keep_anonymous_totals() {
     let store = store();
     let day_start = now_ms() - now_ms() % DAY_MS - 40 * DAY_MS;
@@ -754,6 +806,12 @@ fn firewall_status_should_follow_the_precedence_of_the_firewall() {
         let status = app_firewall_status(CURL, &settings, &saved, &session);
         assert_eq!(status, expected, "{why}");
     }
+    let asking = AegisSettings {
+        ask_to_connect_enabled: true,
+        ..settings.clone()
+    };
+    let status = app_firewall_status(CURL, &asking, &[], &[]);
+    assert_eq!(status, RuleAction::Ask, "unknown apps are asked about");
     let off = AegisSettings {
         firewall_enabled: false,
         ..settings

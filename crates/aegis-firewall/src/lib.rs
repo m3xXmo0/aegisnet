@@ -16,8 +16,8 @@ mod tests;
 mod wfp;
 
 pub use engine::{
-    AegisFirewall, BlockedConnection, EnforcementStatus, FirewallConfig, SkipReason, SkippedRule,
-    Verdict,
+    AegisFirewall, BlockedConnection, Checkpoint, EnforcementStatus, FirewallConfig, SkipReason,
+    SkippedRule, Verdict,
 };
 pub use error::FirewallError;
 

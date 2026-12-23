@@ -255,6 +255,29 @@ impl ParsedTarget {
         }
     }
 
+    /// Whether some outbound traffic falls under both this target and that of a quick rule.
+    fn meets(&self, quick: &Self, dns: &DomainIndex) -> bool {
+        self.direction != Some(Direction::Inbound)
+            && (self.exe.is_none() || quick.exe.is_none() || self.exe == quick.exe)
+            && quick.net.is_none_or(|host| {
+                self.net.is_none_or(|net| net.contains(host.addr))
+                    && self
+                        .domain
+                        .as_ref()
+                        .is_none_or(|domain| dns.ips(domain).any(|ip| ip == host.addr))
+            })
+    }
+
+    /// Whether this target only covers a part of what a quick rule is about.
+    fn is_exception_to(&self, quick: &Self) -> bool {
+        let one_program = self.exe.is_some() && quick.exe.is_none();
+        let some_traffic = self.net.is_some()
+            || self.domain.is_some()
+            || self.port.is_some()
+            || self.protocol.is_some();
+        one_program || (quick.net.is_none() && some_traffic)
+    }
+
     fn matches(&self, flow: &Flow, dns: &DomainIndex) -> bool {
         self.exe.as_ref().is_none_or(|exe| *exe == flow.exe)
             && self.port.is_none_or(|port| port == flow.port)
@@ -373,6 +396,76 @@ impl StoredRule {
         }
         specs
     }
+}
+
+/// Adds a rule for a program, an address or both, and makes sure that it decides:
+///
+/// - Opposite rules of the same scope are switched off.
+/// - Others are outranked. Exceptions from an "allow", such as one blocked address of the
+///   program, stay in force, whereas a "block" is without exception.
+/// - A rule from an earlier time is used again, so that switching back and forth adds none.
+///
+/// Returns the rule in its final form.
+pub(crate) fn add_quick_rule(
+    rules: &mut Vec<StoredRule>,
+    mut quick: StoredRule,
+    dns: &DomainIndex,
+    now_ms: i64,
+) -> Result<FirewallRule> {
+    if quick.target.exe.is_none() && quick.target.net.is_none() {
+        return invalid("neither a program nor an address is given");
+    }
+    let action = quick.rule.action;
+    let same_scope = |rule: &StoredRule| {
+        rule.target.exe == quick.target.exe
+            && rule.target.net == quick.target.net
+            && rule.target.domain.is_none()
+            && rule.target.direction != Some(Direction::Inbound)
+            && !rule.target.is_exception_to(&quick.target)
+    };
+    for rule in rules.iter_mut().filter(|rule| same_scope(rule)) {
+        // "Ask" is no contradiction. If necessary, it is outranked.
+        if rule.rule.action != action && rule.rule.action != RuleAction::Ask {
+            rule.rule.enabled = false;
+        }
+    }
+    let rival = rules
+        .iter()
+        .filter(|rule| {
+            rule.is_live(now_ms)
+                && rule.rule.action != action
+                && rule.weight() > quick.weight()
+                && rule.target.meets(&quick.target, dns)
+                && (action == RuleAction::Block || !rule.target.is_exception_to(&quick.target))
+        })
+        .max_by_key(|rule| rule.rule.priority);
+    let priority = match rival.map(|rule| (&rule.rule.name, rule.rule.priority.checked_add(1))) {
+        Some((name, None)) => {
+            return invalid(format!(
+                "the rule {name:?} has the highest priority there is"
+            ))
+        }
+        Some((_, Some(priority))) => priority,
+        None => quick.rule.priority,
+    };
+
+    let earlier = rules.iter().position(|rule| {
+        !rule.session
+            && rule.rule.action == action
+            && rule.rule.expires_at_ms.is_none()
+            && rule.target.port.is_none()
+            && rule.target.protocol.is_none()
+            && same_scope(rule)
+    });
+    if let Some(index) = earlier {
+        let rule = &mut rules[index].rule;
+        rule.enabled = true;
+        rule.priority = rule.priority.max(priority);
+        return Ok(rule.clone());
+    }
+    quick.rule.priority = priority;
+    rules.push(quick.clone());
+    Ok(quick.rule)
 }
 
 fn ip_protocol(protocol: Protocol, ipv6: bool) -> Option<u8> {

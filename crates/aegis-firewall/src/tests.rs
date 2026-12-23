@@ -6,7 +6,7 @@ use crate::rules::FilterSpec;
 use crate::*;
 use aegis_types::{
     AegisSettings, ConnectionRecord, Direction, FirewallRuleTarget, ProcessInfo, Protocol,
-    RuleAction,
+    QuickRuleRequest, RuleAction,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -132,9 +132,11 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn skipped(rules: &[(&str, SkipReason)]) -> EnforcementStatus {
-    let rules = rules.iter().map(|(rule_id, reason)| SkippedRule {
+/// Each rule by its id and name.
+fn skipped(rules: &[(&str, &str, SkipReason)]) -> EnforcementStatus {
+    let rules = rules.iter().map(|(rule_id, name, reason)| SkippedRule {
         rule_id: rule_id.to_string(),
+        name: name.to_string(),
         reason: reason.clone(),
     });
     EnforcementStatus::Active {
@@ -374,13 +376,14 @@ fn unavailable_engine_is_reported_and_retried() {
 
 #[test]
 fn invalid_stored_and_missing_executables_are_reported_not_fatal() {
-    let invalid = saved_rule(
+    let mut invalid = saved_rule(
         "invalid",
         FirewallRuleTarget {
             remote_cidr: Some("nonsense".into()),
             ..target()
         },
     );
+    invalid.name = "Typo".into();
     let fake = Fake {
         missing_exe: Some(APP.to_lowercase()),
         ..Fake::default()
@@ -388,10 +391,11 @@ fn invalid_stored_and_missing_executables_are_reported_not_fatal() {
     let rules = vec![invalid, saved_rule("missing", app())];
     let (firewall, fake) = start_with(config(rules), fake);
     let message = "invalid firewall rule: \"nonsense\" is not a CIDR range".into();
-    let invalid = ("invalid", SkipReason::Invalid { message });
+    let invalid = ("invalid", "Typo", SkipReason::Invalid { message });
+    let missing = ("missing", "missing", SkipReason::ExecutableNotFound);
     assert_eq!(
         firewall.enforcement_status(),
-        skipped(&[invalid.clone(), ("missing", SkipReason::ExecutableNotFound)])
+        skipped(&[invalid.clone(), missing])
     );
 
     fake.lock().unwrap().missing_exe = None;
@@ -413,7 +417,7 @@ fn expired_rules_lose_their_filters_and_are_marked_on_maintain() {
 
     firewall.maintain_at(end).unwrap();
     assert_eq!(filters(&fake), 0);
-    let expired = skipped(&[(&rule.id, SkipReason::Expired)]);
+    let expired = skipped(&[(&rule.id, "rule", SkipReason::Expired)]);
     assert_eq!(firewall.enforcement_status(), expired);
     // It can still be looked at, extended or deleted.
     assert_eq!(firewall.list_rules(), std::slice::from_ref(&rule));
@@ -426,7 +430,7 @@ fn expired_rules_that_are_switched_off_are_not_reported() {
     let mut rule = saved_rule("r", app());
     rule.expires_at_ms = Some(1);
     let (firewall, _) = start_with(config(vec![rule]), Fake::default());
-    let expired = skipped(&[("r", SkipReason::Expired)]);
+    let expired = skipped(&[("r", "r", SkipReason::Expired)]);
     assert_eq!(firewall.enforcement_status(), expired);
     firewall.toggle_rule("r", false).unwrap();
     assert_eq!(firewall.enforcement_status(), skipped(&[]));
@@ -913,4 +917,209 @@ fn new_rules_and_disabling_settle_pending_prompts() {
 
     firewall.set_enabled(false).unwrap();
     assert!(firewall.pending_prompts().is_empty());
+}
+
+#[test]
+fn a_checkpoint_brings_back_rules_and_prompts() {
+    let (firewall, fake) = start();
+    let kept = firewall
+        .add_rule(request(RuleAction::Block, domain("a.test")))
+        .unwrap();
+    let id = prompt(&firewall, &connection("203.0.113.7", None));
+    let before = firewall.checkpoint();
+
+    firewall.delete_rule(&kept.id).unwrap();
+    firewall
+        .resolve_prompt(answer(&id, RuleAction::Block, "app", true))
+        .unwrap();
+    assert_eq!((filters(&fake), firewall.pending_prompts().len()), (2, 0));
+
+    firewall.restore(before).unwrap();
+    assert_eq!(firewall.list_rules(), [kept]);
+    assert_eq!((filters(&fake), firewall.pending_prompts().len()), (0, 1));
+    firewall
+        .resolve_prompt(answer(&id, RuleAction::Allow, "app", true))
+        .expect("the prompt can be answered again");
+}
+
+// --- Quick rules ---
+
+const PEER: &str = "203.0.113.7";
+
+/// Decides about the app, the address, or the app's traffic to it.
+fn quick(firewall: &AegisFirewall, action: RuleAction, app: bool, ip: bool) -> FirewallRule {
+    let request = QuickRuleRequest {
+        action,
+        exe_path: app.then(|| APP.into()),
+        remote_ip: ip.then(|| PEER.into()),
+    };
+    firewall.apply_quick_rule(request).unwrap()
+}
+
+/// What happens to the app's connections to `PEER` and to another address.
+fn verdicts(firewall: &AegisFirewall) -> [RuleAction; 2] {
+    [PEER, "198.51.100.1"].map(|ip| firewall.verdict(&connection(ip, None)).action)
+}
+
+fn enabled(firewall: &AegisFirewall) -> Vec<FirewallRule> {
+    let mut rules = firewall.list_rules();
+    rules.retain(|rule| rule.enabled);
+    rules
+}
+
+use RuleAction::{Allow, Ask, Block};
+
+#[test]
+fn quick_rules_switch_back_and_forth_without_piling_up() {
+    for (app, ip) in [(true, false), (false, true), (true, true)] {
+        let (firewall, _) = start();
+        for _ in 0..3 {
+            for action in [Block, Allow, Allow] {
+                let rule = quick(&firewall, action, app, ip);
+                assert_eq!(verdicts(&firewall)[0], action, "app {app}, ip {ip}");
+                assert_eq!(enabled(&firewall), [rule]);
+            }
+        }
+        assert_eq!(firewall.list_rules().len(), 2, "one per action");
+        assert!(firewall.list_rules().iter().all(|r| r.priority == 100));
+    }
+}
+
+#[test]
+fn quick_rules_are_named_like_answers() {
+    let (firewall, _) = start();
+    let name = |app, ip| quick(&firewall, Block, app, ip).name;
+    assert_eq!(name(true, false), "Block App.exe");
+    assert_eq!(name(false, true), "Block 203.0.113.7");
+    assert_eq!(name(true, true), "Block App.exe · 203.0.113.7");
+}
+
+#[test]
+fn quick_allow_switches_off_every_block_of_the_same_scope() {
+    let (firewall, _) = start();
+    // As the rule dialog creates it: both directions, with a high priority.
+    let mut both_ways = request(Block, app());
+    both_ways.target.direction = None;
+    both_ways.priority = Some(900);
+    let both_ways = firewall.add_rule(both_ways).unwrap();
+    let mut inbound = request(Block, app());
+    inbound.target.direction = Some(Direction::Inbound);
+    let inbound = firewall.add_rule(inbound).unwrap();
+
+    let allow = quick(&firewall, Allow, true, false);
+    assert_eq!(verdicts(&firewall), [Allow, Allow]);
+    let on: Vec<_> = enabled(&firewall).into_iter().map(|r| r.id).collect();
+    assert_eq!(
+        on,
+        [inbound.id, allow.id],
+        "inbound traffic is not concerned"
+    );
+
+    let block = quick(&firewall, Block, true, false);
+    assert_eq!(block.id, both_ways.id, "switched on again, not duplicated");
+    assert_eq!(verdicts(&firewall), [Block, Block]);
+}
+
+#[test]
+fn quick_allow_overrides_an_earlier_endpoint_answer() {
+    for remember in [true, false] {
+        let (firewall, _) = start();
+        let id = prompt(&firewall, &connection(PEER, None));
+        firewall
+            .resolve_prompt(answer(&id, Block, "endpoint", remember))
+            .unwrap();
+        assert_eq!(verdicts(&firewall), [Block, Ask]);
+        quick(&firewall, Allow, true, true);
+        assert_eq!(verdicts(&firewall), [Allow, Ask], "remember: {remember}");
+    }
+}
+
+#[test]
+fn quick_allow_is_an_exception_from_broader_rules() {
+    let mut wide = request(Block, target());
+    wide.target.remote_cidr = Some("203.0.113.0/24".into());
+    wide.priority = Some(500);
+    let mut ask = request(Ask, app());
+    ask.priority = Some(500);
+    for (broader, elsewhere) in [
+        (request(Block, app()), Block),
+        (ask, Ask),
+        (wide, Ask),
+        (request(Block, domain("ads.test")), Ask),
+    ] {
+        let (firewall, _) = start();
+        firewall.on_dns_resolved("ads.test", &ips(&[PEER])).unwrap();
+        let broader = firewall.add_rule(broader).unwrap();
+        eventually(|| verdicts(&firewall)[0] == broader.action);
+        let allow = quick(&firewall, Allow, true, true);
+        assert_eq!(verdicts(&firewall), [Allow, elsewhere], "{broader:?}");
+        assert_eq!(allow.priority, broader.priority + 1);
+        assert_eq!(enabled(&firewall).len(), 2, "the broader rule stays");
+    }
+}
+
+#[test]
+fn quick_allow_of_a_program_keeps_its_narrower_blocks() {
+    let (firewall, _) = start();
+    quick(&firewall, Block, true, true);
+    quick(&firewall, Allow, true, false);
+    assert_eq!(verdicts(&firewall), [Block, Allow]);
+}
+
+#[test]
+fn quick_block_leaves_no_way_around_it() {
+    let (firewall, _) = start();
+    quick(&firewall, Block, true, false);
+    let exception = quick(&firewall, Allow, true, true);
+    assert_eq!(verdicts(&firewall), [Allow, Block]);
+    quick(&firewall, Block, true, false);
+    assert_eq!(verdicts(&firewall), [Block, Block]);
+    assert_eq!(quick(&firewall, Allow, true, true).id, exception.id);
+    assert_eq!(verdicts(&firewall), [Allow, Block]);
+}
+
+#[test]
+fn quick_rules_need_a_target_and_a_decision() {
+    let (firewall, _) = start();
+    let request = |action, exe: Option<&str>, ip: Option<&str>| QuickRuleRequest {
+        action,
+        exe_path: exe.map(Into::into),
+        remote_ip: ip.map(Into::into),
+    };
+    for invalid in [
+        request(Block, None, None),
+        request(Block, Some(" "), Some("")),
+        request(Block, None, Some("203.0.113.0/24")),
+        request(Ask, Some(APP), None),
+    ] {
+        let error = firewall.apply_quick_rule(invalid.clone()).unwrap_err();
+        assert!(
+            matches!(error, FirewallError::InvalidRule(_)),
+            "{invalid:?}"
+        );
+    }
+    // Nothing can outrank this one, which must not go unnoticed.
+    let mut top = self::request(Block, app());
+    top.priority = Some(u16::MAX);
+    firewall.add_rule(top).unwrap();
+    let error = firewall
+        .apply_quick_rule(request(Allow, Some(APP), Some(PEER)))
+        .unwrap_err();
+    assert!(matches!(error, FirewallError::InvalidRule(_)));
+    assert_eq!(firewall.list_rules().len(), 1);
+}
+
+#[test]
+fn a_rejected_quick_rule_changes_nothing() {
+    let (firewall, fake) = start();
+    let block = quick(&firewall, Block, true, false);
+    fake.lock().unwrap().sync_errors = vec![ACCESS_DENIED];
+    let request = QuickRuleRequest {
+        action: Allow,
+        exe_path: Some(APP.into()),
+        remote_ip: None,
+    };
+    firewall.apply_quick_rule(request).unwrap_err();
+    assert_eq!(firewall.list_rules(), [block]);
+    assert_eq!(verdicts(&firewall), [Block, Block]);
 }

@@ -7,17 +7,19 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use aegis_core::flow_table::IntervalSample;
 use aegis_core::{TelemetryEngine, WindowsTelemetryEngine};
 use aegis_firewall::{
     AegisFirewall, BlockedConnection, EnforcementStatus, FirewallConfig, FirewallEngine,
 };
-use aegis_storage::AegisStore;
+use aegis_storage::{app_firewall_status, AegisStore};
 use aegis_types::{
-    AegisSettings, AnomalyAlert, AppTrafficSummary, AskToConnectDecision, AskToConnectPrompt,
-    ConnectionQuery, ConnectionRecord, CreateFirewallRuleRequest, Direction, FirewallRule,
-    GeoMapNode, OverviewSnapshot, RuleAction, ThroughputSample, TimeRange,
+    AegisSettings, AegisSettingsPatch, AnomalyAlert, AppTrafficSummary, AskToConnectDecision,
+    AskToConnectPrompt, ConnectionQuery, ConnectionRecord, CreateFirewallRuleRequest, Direction,
+    EnforcementState, FirewallRule, GeoMapNode, IpcError, IpcErrorCode, OverviewSnapshot,
+    QuickRuleRequest, RuleAction, SkippedFirewallRule, ThroughputSample, TimeRange,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 /// An otherwise unchanged connection is saved this often to keep its `last_seen_ms` current.
 const HEARTBEAT_MS: i64 = 30_000;
@@ -28,13 +30,14 @@ const BLOCK_WINDOW: Duration = Duration::from_secs(60);
 const MAINTAIN_TICKS: u64 = 10;
 const PRUNE_TICKS: u64 = 3600;
 const DEFAULT_ALERTS: u32 = 200;
-const NOT_SAVED: &str = "in effect until AegisNet exits, but it could not be saved";
+const NOT_SAVED: &str = "nothing was changed, because it could not be saved";
 
 pub struct AppState {
     store: AegisStore,
     telemetry: Box<dyn TelemetryEngine>,
     firewall: Arc<AegisFirewall>,
     settings: Mutex<AegisSettings>,
+    /// Also held while the rules change, see [`Self::change_rules`].
     live: Mutex<Live>,
     /// Ticks until every pending prompt is announced again, 0 for never.
     replay_in: AtomicU8,
@@ -53,7 +56,6 @@ struct Live {
     /// When an attempt was last recorded, by everything that a retry has in common with it.
     recent_blocks: HashMap<BlockedConnection, Instant>,
     announced_prompts: HashSet<String>,
-    last_sample_ms: i64,
     /// Connections blocked since the last sample.
     blocked: u32,
 }
@@ -61,7 +63,8 @@ struct Live {
 /// News of one tick, for forwarding to the UI.
 #[derive(Debug, Default)]
 pub struct Tick {
-    pub sample: Option<ThroughputSample>,
+    /// Oldest first. Several if the previous tick was late.
+    pub samples: Vec<ThroughputSample>,
     pub connections: Vec<ConnectionRecord>,
     pub alerts: Vec<AnomalyAlert>,
     pub prompts: Vec<AskToConnectPrompt>,
@@ -152,7 +155,7 @@ impl AppState {
             alerts,
             connections: self.update_connections(&mut live, self.firewall.drain_blocked()),
             prompts: self.new_prompts(&mut live),
-            sample: self.record_sample(&mut live),
+            samples: self.record_samples(&mut live, self.telemetry.drain_samples()),
         }
     }
 
@@ -291,21 +294,18 @@ impl AppState {
         prompts
     }
 
-    fn record_sample(&self, live: &mut Live) -> Option<ThroughputSample> {
-        let mut sample = self.telemetry.latest_sample()?;
-        if sample.timestamp_ms == live.last_sample_ms {
-            return None;
+    /// Every sample counts the connections blocked in its own interval, never a total.
+    fn record_samples(&self, live: &mut Live, queue: Vec<IntervalSample>) -> Vec<ThroughputSample> {
+        let mut samples: Vec<_> = queue.into_iter().map(|sample| sample.throughput).collect();
+        // Blocks are collected once per tick, so they belong to the latest interval.
+        if let Some(latest) = samples.last_mut() {
+            latest.blocked_count = std::mem::take(&mut live.blocked);
         }
-        live.last_sample_ms = sample.timestamp_ms;
-        sample.blocked_count = std::mem::take(&mut live.blocked);
-        let saved = self.store.insert_throughput_sample(&sample);
-        log_error("saving a throughput sample", saved);
-        // The dashboard shows the count of a live sample as the total of the last 15 minutes.
-        match self.store.query_throughput_series(TimeRange::Last15Min) {
-            Ok(series) => sample.blocked_count = series.iter().map(|s| s.blocked_count).sum(),
-            Err(error) => tracing::error!(%error, "counting blocked connections failed"),
+        for sample in &samples {
+            let saved = self.store.insert_throughput_sample(sample);
+            log_error("saving a throughput sample", saved);
         }
-        Some(sample)
+        samples
     }
 
     pub fn overview(&self, range: TimeRange) -> Result<OverviewSnapshot> {
@@ -315,7 +315,12 @@ impl AppState {
             overview.current_download_bps = sample.download_bps;
             overview.active_connections = sample.active_connections;
         }
-        self.add_live_speeds(&mut overview.top_apps);
+        self.add_live_state(&mut overview.top_apps);
+        (
+            overview.enforcement_status,
+            overview.enforcement_error,
+            overview.skipped_rules,
+        ) = enforcement(self.firewall.enforcement_status());
         overview.is_elevated = self.telemetry.is_elevated();
         overview.is_mock_mode = false;
         Ok(overview)
@@ -341,11 +346,14 @@ impl AppState {
 
     pub fn app_summaries(&self, range: TimeRange) -> Result<Vec<AppTrafficSummary>> {
         let mut apps = self.store.query_app_summaries(range)?;
-        self.add_live_speeds(&mut apps);
+        self.add_live_state(&mut apps);
         Ok(apps)
     }
 
-    fn add_live_speeds(&self, apps: &mut [AppTrafficSummary]) {
+    /// Adds what the database does not know: current speeds and session rules.
+    fn add_live_state(&self, apps: &mut [AppTrafficSummary]) {
+        let settings = self.settings();
+        let (saved, session) = (self.firewall.list_rules(), self.firewall.session_rules());
         let mut speeds: HashMap<String, (u64, u64)> = HashMap::new();
         for record in self.telemetry.active_connections() {
             let app = record.process.exe_path.to_lowercase();
@@ -356,6 +364,7 @@ impl AppState {
         for app in apps {
             let speed = speeds.get(&app.exe_path.to_lowercase());
             (app.current_upload_bps, app.current_download_bps) = speed.copied().unwrap_or_default();
+            app.firewall_status = app_firewall_status(&app.exe_path, &settings, &saved, &session);
         }
     }
 
@@ -367,38 +376,64 @@ impl AppState {
         self.firewall.list_rules()
     }
 
+    /// The only way to change rules: applies the change and saves it, or undoes it if that fails.
+    ///
+    /// One change at a time, so that the database always ends up with what the firewall has. And
+    /// none during a tick, which counts hits and raises prompts.
+    fn change_rules<T>(&self, change: impl FnOnce(&AegisFirewall) -> Result<T>) -> Result<T> {
+        let _live = lock(&self.live);
+        let (before, checkpoint) = (self.firewall.list_rules(), self.firewall.checkpoint());
+        let result = change(&self.firewall)?;
+        let after = self.firewall.list_rules();
+        if let Err(error) = self.store.save_rule_changes(&before, &after) {
+            return Err(match self.firewall.restore(checkpoint) {
+                Ok(()) => error.context(NOT_SAVED),
+                Err(undo) => error.context(format!(
+                    "in effect until AegisNet exits: neither saved nor undone ({undo})"
+                )),
+            });
+        }
+        Ok(result)
+    }
+
     pub fn create_rule(&self, request: CreateFirewallRuleRequest) -> Result<FirewallRule> {
-        let rule = self.firewall.add_rule(request)?;
-        self.store.save_rule(&rule).context(NOT_SAVED)?;
-        Ok(rule)
+        self.change_rules(|firewall| firewall.add_rule(request))
     }
 
     pub fn toggle_rule(&self, rule_id: &str, enabled: bool) -> Result<FirewallRule> {
-        // Saving replaces the hit count, so no tick may be about to add the same hits.
-        let _live = lock(&self.live);
-        let rule = self.firewall.toggle_rule(rule_id, enabled)?;
-        self.store.save_rule(&rule).context(NOT_SAVED)?;
-        Ok(rule)
+        self.change_rules(|firewall| firewall.toggle_rule(rule_id, enabled))
     }
 
     pub fn delete_rule(&self, rule_id: &str) -> Result<()> {
-        self.firewall.delete_rule(rule_id)?;
-        self.store.delete_rule(rule_id).context(NOT_SAVED)?;
-        Ok(())
+        self.change_rules(|firewall| firewall.delete_rule(rule_id))
+    }
+
+    /// See [`AegisFirewall::apply_quick_rule`].
+    pub fn apply_quick_rule(&self, request: QuickRuleRequest) -> Result<FirewallRule> {
+        self.change_rules(|firewall| Ok(firewall.apply_quick_rule(request)?))
     }
 
     /// Returns the new rule if the answer is to be remembered.
     pub fn answer_prompt(&self, decision: AskToConnectDecision) -> Result<Option<FirewallRule>> {
-        let rule = self.firewall.resolve_prompt(decision)?;
-        if let Some(rule) = &rule {
-            self.store.save_rule(rule).context(NOT_SAVED)?;
-        }
-        Ok(rule)
+        self.change_rules(|firewall| firewall.resolve_prompt(decision))
     }
 
-    pub fn anomalies(&self, limit: Option<u32>) -> Result<Vec<AnomalyAlert>> {
-        let limit = limit.unwrap_or(DEFAULT_ALERTS);
-        self.store.list_anomalies(limit, false)
+    /// All prompts that still wait for an answer.
+    pub fn pending_prompts(&self) -> Vec<AskToConnectPrompt> {
+        self.firewall.pending_prompts()
+    }
+
+    pub fn anomalies(
+        &self,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        unacknowledged_only: Option<bool>,
+    ) -> Result<Vec<AnomalyAlert>> {
+        self.store.query_anomalies(
+            limit.unwrap_or(DEFAULT_ALERTS),
+            offset.unwrap_or(0),
+            unacknowledged_only.unwrap_or(false),
+        )
     }
 
     pub fn acknowledge_anomaly(&self, alert_id: &str) -> Result<()> {
@@ -411,19 +446,76 @@ impl AppState {
         lock(&self.settings).clone()
     }
 
-    /// Applies a change to the engines and saves it. Returns the new settings.
+    /// Changes the current settings, whatever they are. Returns the new ones.
     pub fn change_settings(
         &self,
         change: impl FnOnce(&mut AegisSettings),
     ) -> Result<AegisSettings> {
+        self.update_settings(None, change)
+    }
+
+    /// Changes some settings, provided that nobody else has changed any since `expected_version`.
+    pub fn patch_settings(
+        &self,
+        patch: AegisSettingsPatch,
+        expected_version: u64,
+    ) -> Result<AegisSettings> {
+        self.update_settings(Some(expected_version), |settings| patch.apply(settings))
+    }
+
+    /// Replaces all settings, provided that nobody else has changed any since `new` was read.
+    pub fn replace_settings(&self, new: AegisSettings) -> Result<AegisSettings> {
+        self.update_settings(Some(new.settings_version), |settings| *settings = new)
+    }
+
+    /// Saves a change and applies it to the engines, or changes nothing if either fails.
+    fn update_settings(
+        &self,
+        expected_version: Option<u64>,
+        change: impl FnOnce(&mut AegisSettings),
+    ) -> Result<AegisSettings> {
         let mut settings = lock(&self.settings);
+        let version = settings.settings_version;
+        if expected_version.is_some_and(|expected| expected != version) {
+            bail!(IpcError {
+                code: IpcErrorCode::SettingsConflict,
+                message: "the settings have been changed elsewhere in the meantime".to_owned(),
+            });
+        }
         let mut new = settings.clone();
         change(&mut new);
-        self.firewall.apply_settings(&new)?;
+        new.settings_version = version + 1;
+        // Saved first: undoing applied settings would not bring back the prompts they settled.
+        self.store.save_settings(&new).context(NOT_SAVED)?;
+        if let Err(error) = self.firewall.apply_settings(&new) {
+            let undone = self.store.save_settings(&settings);
+            log_error("restoring the saved settings", undone);
+            return Err(error.into());
+        }
         self.telemetry.update_settings(new.clone());
         *settings = new.clone();
-        self.store.save_settings(&new).context(NOT_SAVED)?;
         Ok(new)
+    }
+}
+
+/// Translates the firewall's status for the dashboard.
+fn enforcement(
+    status: EnforcementStatus,
+) -> (EnforcementState, Option<String>, Vec<SkippedFirewallRule>) {
+    match status {
+        EnforcementStatus::Active { skipped_rules } => {
+            let skipped = skipped_rules.into_iter().map(|rule| SkippedFirewallRule {
+                id: rule.rule_id,
+                name: rule.name,
+                reason: rule.reason.to_string(),
+            });
+            (EnforcementState::Active, None, skipped.collect())
+        }
+        EnforcementStatus::Disabled => (EnforcementState::Disabled, None, Vec::new()),
+        EnforcementStatus::NotElevated => (EnforcementState::NotElevated, None, Vec::new()),
+        EnforcementStatus::Unavailable { reason } => {
+            (EnforcementState::Unavailable, Some(reason), Vec::new())
+        }
     }
 }
 
@@ -449,7 +541,44 @@ fn log_error<T, E: std::fmt::Display>(action: &str, result: Result<T, E>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegis_firewall::{SkipReason, SkippedRule};
     use aegis_types::Protocol;
+
+    #[test]
+    fn enforcement_details_reach_the_dashboard() {
+        let skipped = |id: &str, reason| SkippedRule {
+            rule_id: id.into(),
+            name: format!("Rule {id}"),
+            reason,
+        };
+        let status = EnforcementStatus::Active {
+            skipped_rules: vec![
+                skipped("a", SkipReason::Expired),
+                skipped("b", SkipReason::ExecutableNotFound),
+            ],
+        };
+        let (state, error, rules) = enforcement(status);
+        assert_eq!((state, error), (EnforcementState::Active, None));
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|r| (&*r.id, &*r.name, &*r.reason))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("a", "Rule a", "the rule has expired"),
+                ("b", "Rule b", "the program does not exist"),
+            ]
+        );
+        let reason = "the filter engine is off".to_owned();
+        let status = EnforcementStatus::Unavailable {
+            reason: reason.clone(),
+        };
+        assert_eq!(
+            enforcement(status),
+            (EnforcementState::Unavailable, Some(reason), vec![])
+        );
+    }
 
     #[test]
     fn blocked_attempts_are_saved_counted_and_asked_about_once() {
@@ -499,6 +628,28 @@ mod tests {
         assert!(saved.iter().all(|c| c.action == RuleAction::Block));
         let overview = state.overview(TimeRange::Last15Min).unwrap();
         assert_eq!(overview.blocked_connections, 2);
+
+        // Each sample tells of the blocks in its own interval, never of a sum over time.
+        let now = chrono::Utc::now().timestamp_millis();
+        let samples = [now - 2_000, now - 1_000].map(|timestamp_ms| IntervalSample {
+            throughput: ThroughputSample {
+                timestamp_ms,
+                upload_bps: 0,
+                download_bps: 0,
+                active_connections: 0,
+                blocked_count: 0,
+            },
+            interval: Duration::from_secs(1),
+            bytes_sent: 0,
+            bytes_received: 0,
+        });
+        let mut counts = |samples: &[IntervalSample]| -> Vec<u32> {
+            let samples = state.record_samples(&mut live, samples.to_vec());
+            samples.iter().map(|s| s.blocked_count).collect()
+        };
+        assert!(counts(&[]).is_empty(), "the blocks wait for a sample");
+        assert_eq!(counts(&samples[..1]), [2]);
+        assert_eq!(counts(&samples[1..]), [0]);
 
         let long_ago = Instant::now().checked_sub(BLOCK_WINDOW).unwrap();
         live.recent_blocks

@@ -4,7 +4,7 @@ use aegis_types::{
     AegisSettings, AnomalyAlert, Direction, FirewallRule, FirewallRuleTarget, RuleAction,
 };
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::{enum_from_row, enum_from_text, enum_to_text, from_db, now_ms, to_db, AegisStore};
 
@@ -13,29 +13,22 @@ const SETTINGS_KEY: &str = "aegis_settings";
 impl AegisStore {
     /// Inserts a rule or replaces the stored one with the same id.
     pub fn save_rule(&self, rule: &FirewallRule) -> Result<()> {
-        let target = &rule.target;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO firewall_rules VALUES
-                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                rule.id,
-                rule.name,
-                rule.enabled,
-                enum_to_text(&rule.action)?,
-                target.exe_path,
-                target.remote_ip,
-                target.remote_cidr,
-                target.domain,
-                target.remote_port,
-                target.protocol.as_ref().map(enum_to_text).transpose()?,
-                target.direction.as_ref().map(enum_to_text).transpose()?,
-                rule.priority,
-                rule.notes,
-                to_db(rule.hit_count),
-                rule.created_at_ms,
-                rule.expires_at_ms,
-            ],
-        )?;
+        write_rule(&self.conn(), rule)
+    }
+
+    /// Saves atomically how the list of rules changed.
+    pub fn save_rule_changes(&self, before: &[FirewallRule], after: &[FirewallRule]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for rule in after.iter().filter(|rule| !before.contains(rule)) {
+            write_rule(&tx, rule)?;
+        }
+        for rule in before {
+            if !after.iter().any(|kept| kept.id == rule.id) {
+                tx.execute("DELETE FROM firewall_rules WHERE id = ?1", [&rule.id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -149,7 +142,7 @@ impl AegisStore {
 /// rule without a narrower condition, or the default action.
 ///
 /// Rules for inbound traffic only say nothing about that. While the firewall is switched off,
-/// everything is allowed. The precedence is that of `aegis-firewall`: at equal priority saved
+/// everything is allowed. This is the policy; whether Windows enforces it is another matter. The precedence is that of `aegis-firewall`: at equal priority saved
 /// rules beat session rules, block beats allow, and ask ranks last.
 pub fn app_firewall_status(
     exe_path: &str,
@@ -160,6 +153,10 @@ pub fn app_firewall_status(
     if !settings.firewall_enabled {
         return RuleAction::Allow;
     }
+    let default = match settings.default_outbound_action {
+        RuleAction::Allow if settings.ask_to_connect_enabled => RuleAction::Ask,
+        action => action,
+    };
     let now = now_ms();
     let saved = saved_rules.iter().map(|rule| (rule, true));
     let session = session_rules.iter().map(|rule| (rule, false));
@@ -188,7 +185,34 @@ pub fn app_firewall_status(
                 action == RuleAction::Block,
             )
         })
-        .map_or(settings.default_outbound_action, |(rule, _)| rule.action)
+        .map_or(default, |(rule, _)| rule.action)
+}
+
+fn write_rule(conn: &Connection, rule: &FirewallRule) -> Result<()> {
+    let target = &rule.target;
+    conn.execute(
+        "INSERT OR REPLACE INTO firewall_rules VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            rule.id,
+            rule.name,
+            rule.enabled,
+            enum_to_text(&rule.action)?,
+            target.exe_path,
+            target.remote_ip,
+            target.remote_cidr,
+            target.domain,
+            target.remote_port,
+            target.protocol.as_ref().map(enum_to_text).transpose()?,
+            target.direction.as_ref().map(enum_to_text).transpose()?,
+            rule.priority,
+            rule.notes,
+            to_db(rule.hit_count),
+            rule.created_at_ms,
+            rule.expires_at_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 fn rule_from_row(row: &Row) -> rusqlite::Result<FirewallRule> {

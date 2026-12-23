@@ -49,3 +49,16 @@ it('keeps live connections, decisions and listeners on Tauri', async () => {
   expect(invoke).toHaveBeenCalledWith('acknowledge_anomaly', { alertId: 'alert' });
   expect(listen).toHaveBeenCalledWith('aegis://ask-to-connect', expect.any(Function));
 });
+it('keeps rejections of commands readable and their code available', async () => {
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+  invoke
+    .mockResolvedValueOnce({ isMockMode: false })
+    .mockRejectedValueOnce({ code: 'PROMPT_NOT_FOUND', message: 'already resolved' })
+    .mockRejectedValueOnce('command not found');
+  const { aegisApi: api } = await import('./client');
+  const answer = { promptId: 'p', action: 'allow', remember: true, scope: 'app' } as const;
+  const error = await api.respondAskToConnect(answer).catch((e) => e);
+  expect(String(error)).toBe('Error: already resolved');
+  expect(error.code).toBe('PROMPT_NOT_FOUND');
+  await expect(api.getSettings()).rejects.toBe('command not found');
+});

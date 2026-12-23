@@ -87,6 +87,14 @@ export interface GeoMapNode {
   topApps: string[];
 }
 
+export type EnforcementState = 'active' | 'disabled' | 'not_elevated' | 'unavailable';
+
+export interface SkippedFirewallRule {
+  id: string;
+  name: string;
+  reason: string;
+}
+
 export interface OverviewSnapshot {
   totalBytesSent: number;
   totalBytesReceived: number;
@@ -100,6 +108,10 @@ export interface OverviewSnapshot {
   askToConnectEnabled: boolean;
   isElevated: boolean;
   isMockMode: boolean;
+  enforcementStatus: EnforcementState;
+  /** Set if `enforcementStatus` is `unavailable`. */
+  enforcementError: string | null;
+  skippedRules: SkippedFirewallRule[];
   series: ThroughputSample[];
   topApps: AppTrafficSummary[];
 }
@@ -134,6 +146,13 @@ export interface CreateFirewallRuleRequest {
   priority?: number;
   notes?: string | null;
   expiresAtMs?: number | null;
+}
+
+/** At least one of `exePath` and `remoteIp` is required. */
+export interface QuickRuleRequest {
+  action: 'allow' | 'block';
+  exePath: string | null;
+  remoteIp: string | null;
 }
 
 export interface AskToConnectPrompt {
@@ -191,6 +210,8 @@ export interface ConnectionQuery {
 }
 
 export interface AegisSettings {
+  /** Counts the changes. Pass it as `expectedVersion` to `patch_settings`. */
+  settingsVersion: number;
   firewallEnabled: boolean;
   askToConnectEnabled: boolean;
   defaultOutboundAction: RuleAction;
@@ -202,9 +223,22 @@ export interface AegisSettings {
   geoipDbPath: string | null;
 }
 
+/** Settings left out keep their value; `geoipDbPath: null` clears the path. */
+export type AegisSettingsPatch = Partial<Omit<AegisSettings, 'settingsVersion'>>;
+
+export type IpcErrorCode = 'PROMPT_NOT_FOUND' | 'SETTINGS_CONFLICT' | 'INTERNAL';
+
+/** The rejection of every Tauri command. */
+export interface IpcError {
+  code: IpcErrorCode;
+  message: string;
+}
+
 export const AEGIS_EVENTS = {
   THROUGHPUT_TICK: 'aegis://throughput-tick',
   CONNECTION_UPSERT: 'aegis://connection-upsert',
   ANOMALY_ALERT: 'aegis://anomaly-alert',
   ASK_TO_CONNECT: 'aegis://ask-to-connect',
+  /** Carries the new `AegisSettings`. */
+  SETTINGS_CHANGED: 'aegis://settings-changed',
 } as const;

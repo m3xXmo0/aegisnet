@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use aegis_types::{
-    AnomalyAlert, AppTrafficSummary, ConnectionQuery, ConnectionRecord, GeoInfo, GeoMapNode,
-    OverviewSnapshot, ProcessInfo, ThroughputSample, TimeRange,
+    AnomalyAlert, AppTrafficSummary, ConnectionQuery, ConnectionRecord, EnforcementState, GeoInfo,
+    GeoMapNode, OverviewSnapshot, ProcessInfo, ThroughputSample, TimeRange,
 };
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, types::Value, Row};
@@ -304,8 +304,8 @@ impl AegisStore {
         Ok(points.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Dashboard snapshot from stored data. Live fields (`current_*`, `is_elevated`) come from
-    /// the latest sample or stay unset; the app overwrites them with engine state.
+    /// Dashboard snapshot from stored data. Live fields (`current_*`, `is_elevated` and all about
+    /// enforcement) stay unset; the app overwrites them with engine state.
     pub fn query_overview(&self, range: TimeRange) -> Result<OverviewSnapshot> {
         let settings = self.load_settings()?;
         let series = self.query_throughput_series(range)?;
@@ -351,6 +351,9 @@ impl AegisStore {
             ask_to_connect_enabled: settings.ask_to_connect_enabled,
             is_elevated: false,
             is_mock_mode: false,
+            enforcement_status: EnforcementState::Unavailable,
+            enforcement_error: None,
+            skipped_rules: Vec::new(),
             series,
             top_apps,
         })

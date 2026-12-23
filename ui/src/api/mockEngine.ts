@@ -20,6 +20,7 @@ import { applies, target } from './rules';
 
 const day = 86400000;
 const defaults: AegisSettings = {
+  settingsVersion: 0,
   firewallEnabled: true,
   askToConnectEnabled: false,
   defaultOutboundAction: 'allow',
@@ -319,6 +320,13 @@ export class MockEngine {
       askToConnectEnabled: this.settings.askToConnectEnabled,
       isElevated: this.elevated,
       isMockMode: true,
+      enforcementStatus: !this.settings.firewallEnabled
+        ? 'disabled'
+        : this.elevated
+          ? 'active'
+          : 'not_elevated',
+      enforcementError: null,
+      skippedRules: [],
       series,
       topApps: apps.slice(0, 6),
     };

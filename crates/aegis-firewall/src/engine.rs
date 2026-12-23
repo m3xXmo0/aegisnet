@@ -4,15 +4,18 @@ use crate::ask_queue::{decision_target, AskQueue};
 use crate::dns::DomainIndex;
 use crate::error::FirewallError;
 use crate::rules::{
-    compile, default_block, evaluate, is_essential, normalize_domain, FilterSpec, Flow, StoredRule,
+    add_quick_rule, compile, default_block, evaluate, is_essential, normalize_domain, FilterSpec,
+    Flow, StoredRule,
 };
 use crate::FirewallEngine;
 use aegis_types::{
     AegisSettings, AskToConnectDecision, AskToConnectPrompt, ConnectionRecord,
-    CreateFirewallRuleRequest, Direction, FirewallRule, Protocol, RuleAction,
+    CreateFirewallRuleRequest, Direction, FirewallRule, FirewallRuleTarget, Protocol,
+    QuickRuleRequest, RuleAction,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -74,6 +77,7 @@ pub enum EnforcementStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SkippedRule {
     pub rule_id: String,
+    pub name: String,
     pub reason: SkipReason,
 }
 
@@ -88,6 +92,19 @@ pub enum SkipReason {
     ExecutableNotFound,
     /// Windows cannot identify the executable, e.g. for lack of access. Retried as well.
     ExecutableUnavailable { message: String },
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid { message } => f.write_str(message),
+            Self::Expired => f.write_str("the rule has expired"),
+            Self::ExecutableNotFound => f.write_str("the program does not exist"),
+            Self::ExecutableUnavailable { message } => {
+                write!(f, "Windows cannot identify the program: {message}")
+            }
+        }
+    }
 }
 
 /// The policy's answer for one connection.
@@ -133,6 +150,12 @@ struct State {
     invalid: Vec<SkippedRule>,
     /// Rules without effect as of the last sync.
     skipped: BTreeMap<String, SkipReason>,
+}
+
+/// Rules and open prompts at one point in time, see [`AegisFirewall::checkpoint`].
+pub struct Checkpoint {
+    rules: Vec<StoredRule>,
+    prompts: Vec<AskToConnectPrompt>,
 }
 
 struct Decision {
@@ -246,7 +269,7 @@ impl AegisFirewall {
         let mut invalid = Vec::new();
         let mut rules = Vec::new();
         for rule in config.rules {
-            let rule_id = rule.id.clone();
+            let (rule_id, name) = (rule.id.clone(), rule.name.clone());
             match StoredRule::new(rule, false) {
                 Ok(rule) => rules.push(rule),
                 Err(error) => {
@@ -254,6 +277,7 @@ impl AegisFirewall {
                     let message = error.to_string();
                     invalid.push(SkippedRule {
                         rule_id,
+                        name,
                         reason: SkipReason::Invalid { message },
                     });
                 }
@@ -415,8 +439,14 @@ impl AegisFirewall {
         } else if let Some(reason) = state.problem.clone() {
             EnforcementStatus::Unavailable { reason }
         } else {
+            let name = |rule_id: &str| {
+                let mut rules = state.policy.rules.iter().map(|r| &r.rule);
+                rules.find(|r| r.id == rule_id).map(|r| r.name.clone())
+            };
             let skipped = state.skipped.iter().map(|(rule_id, reason)| SkippedRule {
                 rule_id: rule_id.clone(),
+                // The filters of the default policy belong to no rule.
+                name: name(rule_id).unwrap_or_else(|| rule_id.clone()),
                 reason: reason.clone(),
             });
             EnforcementStatus::Active {
@@ -433,6 +463,74 @@ impl AegisFirewall {
             policy.default_outbound = settings.default_outbound_action;
             Ok(())
         })
+    }
+
+    /// "Don't remember" answers, which last until AegisNet exits and are not listed.
+    pub fn session_rules(&self) -> Vec<FirewallRule> {
+        let state = self.lock();
+        let session = state.policy.rules.iter().filter(|r| r.session);
+        session.map(|r| r.rule.clone()).collect()
+    }
+
+    /// Allows or blocks a program, an address or a program's traffic to an address in one step.
+    /// Unlike a rule from [`FirewallEngine::add_rule`] it takes effect whatever other rules say,
+    /// by switching off or outranking them. Returns the rule in charge, which may be an older one.
+    pub fn apply_quick_rule(&self, req: QuickRuleRequest) -> Result<FirewallRule, FirewallError> {
+        let Some(verb) = verb(req.action) else {
+            let message = "a quick rule either allows or blocks";
+            return Err(FirewallError::InvalidRule(message.to_owned()));
+        };
+        let program = req.exe_path.as_deref().map(str::trim);
+        let program = program.and_then(|path| path.rsplit(['\\', '/']).next());
+        let host = req.remote_ip.as_deref().map(str::trim);
+        let subject: Vec<&str> = [program, host].into_iter().flatten().collect();
+        let quick = StoredRule::new(
+            new_rule(CreateFirewallRuleRequest {
+                name: format!("{verb} {}", subject.join(" · ")),
+                action: req.action,
+                target: FirewallRuleTarget {
+                    exe_path: req.exe_path,
+                    remote_ip: req.remote_ip,
+                    remote_cidr: None,
+                    domain: None,
+                    remote_port: None,
+                    protocol: None,
+                    direction: Some(Direction::Outbound),
+                },
+                priority: None,
+                notes: None,
+                expires_at_ms: None,
+            }),
+            false,
+        )?;
+        let mut state = self.lock();
+        let mut rules = state.policy.rules.clone();
+        let rule = add_quick_rule(&mut rules, quick, &state.dns, now_ms())?;
+        self.update(&mut state, |policy| {
+            policy.rules = rules;
+            Ok(rule)
+        })
+    }
+
+    /// Remembers the rules and prompts, so that [`Self::restore`] can undo what follows. The
+    /// caller has to rule out other changes and calls of [`Self::observe_connection`] meanwhile.
+    pub fn checkpoint(&self) -> Checkpoint {
+        let state = self.lock();
+        Checkpoint {
+            rules: state.policy.rules.clone(),
+            prompts: state.queue.pending().to_vec(),
+        }
+    }
+
+    /// Goes back to a checkpoint, or changes nothing if the filter engine rejects it.
+    pub fn restore(&self, checkpoint: Checkpoint) -> Result<(), FirewallError> {
+        let mut state = self.lock();
+        self.update(&mut state, |policy| {
+            policy.rules = checkpoint.rules;
+            Ok(())
+        })?;
+        state.queue.restore(checkpoint.prompts);
+        Ok(())
     }
 
     /// Connections that AegisNet has blocked since the previous call, repeated attempts included.
@@ -530,6 +628,15 @@ pub(crate) fn win32_path(device_path: &str) -> String {
     }
 }
 
+/// How the names of generated rules begin, `None` for "ask".
+fn verb(action: RuleAction) -> Option<&'static str> {
+    match action {
+        RuleAction::Allow => Some("Allow"),
+        RuleAction::Block => Some("Block"),
+        RuleAction::Ask => None,
+    }
+}
+
 fn new_rule(req: CreateFirewallRuleRequest) -> FirewallRule {
     FirewallRule {
         id: uuid::Uuid::new_v4().to_string(),
@@ -613,13 +720,9 @@ impl FirewallEngine for AegisFirewall {
         let mut state = self.lock();
         let prompt = state.queue.get(&decision.prompt_id)?.clone();
         let target = decision_target(&prompt, &decision.scope)?;
-        let verb = match decision.action {
-            RuleAction::Allow => "Allow",
-            RuleAction::Block => "Block",
-            RuleAction::Ask => {
-                state.queue.retain(|p| p.prompt_id != decision.prompt_id);
-                return Ok(None);
-            }
+        let Some(verb) = verb(decision.action) else {
+            state.queue.retain(|p| p.prompt_id != decision.prompt_id);
+            return Ok(None);
         };
 
         // Match the priority of the ask rule behind the prompt, or the answer would never win.

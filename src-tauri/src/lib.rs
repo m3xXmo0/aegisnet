@@ -9,10 +9,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use aegis_types::events;
+use aegis_types::{events, AegisSettings};
 use anyhow::{Context, Result};
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WindowEvent};
 
 use state::{AppState, Tick};
 
@@ -81,7 +81,7 @@ fn database_path() -> Result<PathBuf> {
 fn run_ticker(app: &AppHandle, state: &AppState, stopped: &Receiver<()>) {
     let mut next = Instant::now();
     loop {
-        // Counted from the previous deadline: ticking slower than the sampler would lose samples.
+        // Counted from the previous deadline, so that ticks keep pace with the sampler.
         next = (next + TICK).max(Instant::now());
         let wait = next.saturating_duration_since(Instant::now());
         if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
@@ -91,9 +91,17 @@ fn run_ticker(app: &AppHandle, state: &AppState, stopped: &Receiver<()>) {
     }
 }
 
+/// Shows new settings in the tray menu and tells the dashboard, whichever of them made the change.
+fn announce_settings<R: Runtime>(app: &AppHandle<R>, settings: &AegisSettings) {
+    tray::sync(app, settings);
+    if let Err(error) = app.emit(events::SETTINGS_CHANGED, settings) {
+        tracing::warn!(%error, "announcing the new settings failed");
+    }
+}
+
 fn publish(app: &AppHandle, tick: &Tick) {
     let mut result = Ok(());
-    if let Some(sample) = &tick.sample {
+    for sample in &tick.samples {
         result = result.and(app.emit(events::THROUGHPUT_TICK, sample));
     }
     for connection in &tick.connections {

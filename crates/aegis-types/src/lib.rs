@@ -4,7 +4,7 @@
 //! IMPORTANT: All structs serialized over Tauri IPC and MCP MUST use `#[serde(rename_all = "camelCase")]`
 //! and remain strictly in sync with `ui/src/types/ipc.ts`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Transport protocol for a network flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -152,6 +152,30 @@ pub struct GeoMapNode {
     pub top_apps: Vec<String>,
 }
 
+/// Whether firewall rules really take effect, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementState {
+    /// Enforced, except for the skipped rules.
+    Active,
+    /// Switched off by the user.
+    Disabled,
+    /// Rules are only evaluated until AegisNet runs as Administrator.
+    NotElevated,
+    /// The Windows filter engine cannot be used, see `enforcement_error`.
+    Unavailable,
+}
+
+/// A firewall rule that is switched on but has no effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedFirewallRule {
+    pub id: String,
+    pub name: String,
+    /// Human-readable.
+    pub reason: String,
+}
+
 /// High-level dashboard overview snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +192,11 @@ pub struct OverviewSnapshot {
     pub ask_to_connect_enabled: bool,
     pub is_elevated: bool,
     pub is_mock_mode: bool,
+    /// What `firewall_enabled` alone does not tell: whether the rules are enforced right now.
+    pub enforcement_status: EnforcementState,
+    /// Set if `enforcement_status` is `unavailable`.
+    pub enforcement_error: Option<String>,
+    pub skipped_rules: Vec<SkippedFirewallRule>,
     pub series: Vec<ThroughputSample>,
     pub top_apps: Vec<AppTrafficSummary>,
 }
@@ -211,6 +240,17 @@ pub struct CreateFirewallRuleRequest {
     pub priority: Option<u16>,
     pub notes: Option<String>,
     pub expires_at_ms: Option<i64>,
+}
+
+/// One-click decision about a program, an address, or a program's traffic to an address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickRuleRequest {
+    /// `Allow` or `Block`.
+    pub action: RuleAction,
+    /// At least one of `exe_path` and `remote_ip` is required.
+    pub exe_path: Option<String>,
+    pub remote_ip: Option<String>,
 }
 
 /// Pending Ask-to-Connect decision emitted when an unknown app requests network access.
@@ -298,6 +338,9 @@ pub struct ConnectionQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AegisSettings {
+    /// Counts the changes. Missing in databases from before it existed.
+    #[serde(default)]
+    pub settings_version: u64,
     pub firewall_enabled: bool,
     pub ask_to_connect_enabled: bool,
     pub default_outbound_action: RuleAction,
@@ -312,6 +355,7 @@ pub struct AegisSettings {
 impl Default for AegisSettings {
     fn default() -> Self {
         Self {
+            settings_version: 0,
             firewall_enabled: true,
             ask_to_connect_enabled: false,
             default_outbound_action: RuleAction::Allow,
@@ -325,10 +369,85 @@ impl Default for AegisSettings {
     }
 }
 
+/// The settings to change. Those left out keep their value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AegisSettingsPatch {
+    pub firewall_enabled: Option<bool>,
+    pub ask_to_connect_enabled: Option<bool>,
+    pub default_outbound_action: Option<RuleAction>,
+    pub history_retention_days: Option<u32>,
+    pub upload_spike_threshold_mb_per_min: Option<u32>,
+    pub alert_on_new_app: Option<bool>,
+    pub alert_on_new_country: Option<bool>,
+    pub mcp_server_enabled: Option<bool>,
+    /// `Some(None)`, which is `null` in JSON, clears the path.
+    #[serde(deserialize_with = "present")]
+    pub geoip_db_path: Option<Option<String>>,
+}
+
+/// Tells `null` from a missing field.
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(value).map(Some)
+}
+
+impl AegisSettingsPatch {
+    pub fn apply(self, settings: &mut AegisSettings) {
+        fn set<T>(field: &mut T, new: Option<T>) {
+            if let Some(new) = new {
+                *field = new;
+            }
+        }
+        let s = settings;
+        set(&mut s.firewall_enabled, self.firewall_enabled);
+        set(&mut s.ask_to_connect_enabled, self.ask_to_connect_enabled);
+        set(&mut s.default_outbound_action, self.default_outbound_action);
+        set(&mut s.history_retention_days, self.history_retention_days);
+        set(
+            &mut s.upload_spike_threshold_mb_per_min,
+            self.upload_spike_threshold_mb_per_min,
+        );
+        set(&mut s.alert_on_new_app, self.alert_on_new_app);
+        set(&mut s.alert_on_new_country, self.alert_on_new_country);
+        set(&mut s.mcp_server_enabled, self.mcp_server_enabled);
+        set(&mut s.geoip_db_path, self.geoip_db_path);
+    }
+}
+
+/// What the UI can react to without parsing messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IpcErrorCode {
+    /// The prompt has been answered or settled by a rule. Drop it.
+    PromptNotFound,
+    /// Somebody else changed the settings since they were read. Load them again.
+    SettingsConflict,
+    /// Anything else, see the message.
+    Internal,
+}
+
+/// The rejection of every Tauri command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcError {
+    pub code: IpcErrorCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IpcError {}
+
 /// Tauri event channel names shared between Rust backend and TypeScript frontend.
 pub mod events {
     pub const THROUGHPUT_TICK: &str = "aegis://throughput-tick";
     pub const CONNECTION_UPSERT: &str = "aegis://connection-upsert";
     pub const ANOMALY_ALERT: &str = "aegis://anomaly-alert";
     pub const ASK_TO_CONNECT: &str = "aegis://ask-to-connect";
+    /// Carries the new `AegisSettings`, whether the dashboard or the tray changed them.
+    pub const SETTINGS_CHANGED: &str = "aegis://settings-changed";
 }

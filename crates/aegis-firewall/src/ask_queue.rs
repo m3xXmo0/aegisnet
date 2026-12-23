@@ -75,6 +75,11 @@ impl AskQueue {
             .ok_or_else(|| FirewallError::PromptNotFound(prompt_id.to_owned()))
     }
 
+    /// Puts the queue back to an earlier state without announcing the prompts again.
+    pub(crate) fn restore(&mut self, pending: Vec<AskToConnectPrompt>) {
+        self.pending = pending;
+    }
+
     pub(crate) fn retain(&mut self, keep: impl FnMut(&AskToConnectPrompt) -> bool) {
         self.pending.retain(keep);
     }
