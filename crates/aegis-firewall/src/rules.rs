@@ -1,0 +1,787 @@
+//! Rule validation, in-memory matching and compilation into WFP filter descriptions.
+//!
+//! Matching and compilation share [`StoredRule::weight`], so the in-memory verdict and the
+//! filter that wins inside the AegisNet sublayer always agree.
+
+use crate::dns::DomainIndex;
+use crate::error::FirewallError;
+use aegis_types::{
+    AskToConnectPrompt, ConnectionRecord, Direction, FirewallRule, FirewallRuleTarget, Protocol,
+    RuleAction,
+};
+use std::net::IpAddr;
+
+type Result<T> = std::result::Result<T, FirewallError>;
+
+fn invalid<T>(message: impl Into<String>) -> Result<T> {
+    Err(FirewallError::InvalidRule(message.into()))
+}
+
+/// An IP network with its host bits cleared. IPv4-mapped IPv6 input becomes IPv4, because
+/// that is how WFP classifies such traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
+        let (addr, prefix) = match addr {
+            IpAddr::V6(v6) if (96..=128).contains(&prefix) => match v6.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), prefix - 96),
+                None => (addr, prefix),
+            },
+            _ => (addr, prefix),
+        };
+        let addr = match addr {
+            IpAddr::V4(v4) if prefix <= 32 => IpAddr::V4((u32::from(v4) & v4_mask(prefix)).into()),
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V6((u128::from(v6) & mask).into())
+            }
+            _ => return None,
+        };
+        Some(Self { addr, prefix })
+    }
+
+    fn host(addr: IpAddr) -> Self {
+        let addr = addr.to_canonical();
+        let prefix = if addr.is_ipv4() { 32 } else { 128 };
+        Self { addr, prefix }
+    }
+
+    pub(crate) fn parse_cidr(cidr: &str) -> Result<Self> {
+        cidr.split_once('/')
+            .and_then(|(addr, prefix)| Self::new(addr.parse().ok()?, prefix.parse().ok()?))
+            .map_or_else(|| invalid(format!("{cidr:?} is not a CIDR range")), Ok)
+    }
+
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_ipv4() == self.addr.is_ipv4() && Self::new(ip, self.prefix) == Some(*self)
+    }
+
+    pub(crate) fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    pub(crate) fn prefix(&self) -> u8 {
+        self.prefix
+    }
+}
+
+pub(crate) fn v4_mask(prefix: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+}
+
+/// Parses an address, dropping an IPv6 zone such as `%12`.
+fn parse_ip(ip: &str) -> Option<IpAddr> {
+    let addr: IpAddr = ip.split('%').next()?.trim().parse().ok()?;
+    Some(addr.to_canonical())
+}
+
+/// Lowercases a DNS name and strips its root dot.
+pub(crate) fn normalize_domain(domain: &str) -> Result<String> {
+    let name = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if name.len() > 253 || !name.split('.').all(label_ok) || name.parse::<IpAddr>().is_ok() {
+        return invalid(format!(
+            "{domain:?} is not a domain name (use punycode for international names)"
+        ));
+    }
+    Ok(name)
+}
+
+fn normalize_exe(path: &str) -> String {
+    path.trim().replace('/', "\\").to_lowercase()
+}
+
+fn non_blank(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A traffic flow in the form rules are matched against.
+pub(crate) struct Flow {
+    exe: String,
+    protocol: Protocol,
+    direction: Direction,
+    ip: Option<IpAddr>,
+    port: u16,
+    domain: Option<String>,
+}
+
+impl Flow {
+    fn new(
+        exe: &str,
+        protocol: Protocol,
+        direction: Direction,
+        ip: &str,
+        port: u16,
+        domain: Option<&str>,
+    ) -> Self {
+        Self {
+            exe: normalize_exe(exe),
+            protocol,
+            direction,
+            ip: parse_ip(ip),
+            port,
+            domain: domain.and_then(|d| normalize_domain(d).ok()),
+        }
+    }
+}
+
+impl From<&ConnectionRecord> for Flow {
+    fn from(c: &ConnectionRecord) -> Self {
+        Self::new(
+            &c.process.exe_path,
+            c.protocol,
+            c.direction,
+            &c.remote_ip,
+            c.remote_port,
+            c.domain.as_deref(),
+        )
+    }
+}
+
+impl From<&AskToConnectPrompt> for Flow {
+    fn from(p: &AskToConnectPrompt) -> Self {
+        Self::new(
+            &p.process.exe_path,
+            p.protocol,
+            Direction::Outbound,
+            &p.remote_ip,
+            p.remote_port,
+            p.domain.as_deref(),
+        )
+    }
+}
+
+/// Validated form of [`FirewallRuleTarget`]; all present fields must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedTarget {
+    exe: Option<String>,
+    net: Option<IpNet>,
+    domain: Option<String>,
+    port: Option<u16>,
+    protocol: Option<Protocol>,
+    direction: Option<Direction>,
+}
+
+impl ParsedTarget {
+    fn parse(target: &FirewallRuleTarget) -> Result<Self> {
+        let exe = non_blank(&target.exe_path).map(normalize_exe);
+        if exe.as_deref().is_some_and(|e| e.contains('\0')) {
+            return invalid("executable path contains a NUL character");
+        }
+        let ip = match non_blank(&target.remote_ip) {
+            Some(ip) => match parse_ip(ip) {
+                Some(addr) => Some(IpNet::host(addr)),
+                None => return invalid(format!("{ip:?} is not an IP address")),
+            },
+            None => None,
+        };
+        let cidr = non_blank(&target.remote_cidr)
+            .map(IpNet::parse_cidr)
+            .transpose()?;
+        // WFP ORs conditions on the same field, so the two are intersected here instead.
+        let net = match (ip, cidr) {
+            (Some(ip), Some(cidr)) if !cidr.contains(ip.addr) => {
+                return invalid("remoteIp lies outside remoteCidr, the rule can never match");
+            }
+            (ip, cidr) => ip.or(cidr),
+        };
+        let parsed = Self {
+            exe,
+            net,
+            domain: non_blank(&target.domain)
+                .map(normalize_domain)
+                .transpose()?,
+            port: target.remote_port.filter(|port| *port != 0),
+            protocol: target.protocol,
+            direction: target.direction,
+        };
+        match parsed {
+            Self {
+                exe: None,
+                net: None,
+                domain: None,
+                port: None,
+                protocol: None,
+                direction: None,
+            } => invalid("the target is empty and would match all traffic"),
+            Self {
+                protocol: Some(Protocol::Other),
+                ..
+            } => invalid("protocol \"other\" cannot be expressed as a filter"),
+            Self {
+                protocol: Some(Protocol::Icmp),
+                port: Some(_),
+                ..
+            } => invalid("ICMP has no ports"),
+            parsed => Ok(parsed),
+        }
+    }
+
+    fn matches(&self, flow: &Flow, dns: &DomainIndex) -> bool {
+        self.exe.as_ref().is_none_or(|exe| *exe == flow.exe)
+            && self.port.is_none_or(|port| port == flow.port)
+            && self.protocol.is_none_or(|p| p == flow.protocol)
+            && self.direction.is_none_or(|d| d == flow.direction)
+            && self
+                .net
+                .is_none_or(|net| flow.ip.is_some_and(|ip| net.contains(ip)))
+            && self.domain.as_ref().is_none_or(|domain| {
+                flow.domain.as_ref() == Some(domain)
+                    || flow.ip.is_some_and(|ip| dns.ips(domain).any(|d| d == ip))
+            })
+    }
+}
+
+/// A validated rule plus its lifetime scope.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredRule {
+    pub(crate) rule: FirewallRule,
+    /// Session rules come from "don't remember" decisions and are never listed or persisted.
+    pub(crate) session: bool,
+    target: ParsedTarget,
+}
+
+impl StoredRule {
+    pub(crate) fn new(rule: FirewallRule, session: bool) -> Result<Self> {
+        if rule.name.trim().is_empty() {
+            return invalid("the name is empty");
+        }
+        let target = ParsedTarget::parse(&rule.target)?;
+        if rule.action == RuleAction::Ask && target.direction == Some(Direction::Inbound) {
+            return invalid("ask rules only apply to outbound traffic");
+        }
+        Ok(Self {
+            rule,
+            session,
+            target,
+        })
+    }
+
+    pub(crate) fn domain(&self) -> Option<&str> {
+        self.target.domain.as_deref()
+    }
+
+    pub(crate) fn is_live(&self, now_ms: i64) -> bool {
+        self.rule.enabled && self.rule.expires_at_ms.is_none_or(|end| end > now_ms)
+    }
+
+    /// Precedence: higher priority first; at equal priority saved rules beat session rules and
+    /// block beats allow. Ask ranks last so that any answer to it takes effect.
+    fn weight(&self) -> u64 {
+        let rank = match (self.rule.action, self.session) {
+            (RuleAction::Ask, _) => 0,
+            (RuleAction::Allow, true) => 1,
+            (RuleAction::Block, true) => 2,
+            (RuleAction::Allow, false) => 3,
+            (RuleAction::Block, false) => 4,
+        };
+        u64::from(self.rule.priority) << 3 | rank
+    }
+
+    fn matches(&self, flow: &Flow, dns: &DomainIndex) -> bool {
+        let askable = self.rule.action != RuleAction::Ask || flow.direction == Direction::Outbound;
+        askable && self.target.matches(flow, dns)
+    }
+
+    /// Expands the rule into WFP filters. Ask rules produce none: user-mode WFP cannot hold a
+    /// connection open for an answer, so lower-priority filters keep deciding until then.
+    fn compile(&self, dns: &DomainIndex) -> Vec<FilterSpec> {
+        let block = match self.rule.action {
+            RuleAction::Allow => false,
+            RuleAction::Block => true,
+            RuleAction::Ask => return Vec::new(),
+        };
+        let target = &self.target;
+        let remotes: Vec<Option<IpNet>> = match &target.domain {
+            Some(domain) => dns
+                .ips(domain)
+                .filter(|ip| target.net.is_none_or(|net| net.contains(*ip)))
+                .map(|ip| Some(IpNet::host(ip)))
+                .collect(),
+            None => vec![target.net],
+        };
+
+        let mut specs = Vec::new();
+        for remote in remotes {
+            for direction in [Direction::Outbound, Direction::Inbound] {
+                for ipv6 in [false, true] {
+                    if target.direction.is_some_and(|d| d != direction)
+                        || remote.is_some_and(|net| net.addr.is_ipv6() != ipv6)
+                    {
+                        continue;
+                    }
+                    specs.push(FilterSpec {
+                        rule_id: self.rule.id.clone(),
+                        block,
+                        weight: self.weight(),
+                        direction,
+                        ipv6,
+                        exe_path: target.exe.clone(),
+                        remote,
+                        remote_port: target.port,
+                        protocol: target.protocol.and_then(|p| ip_protocol(p, ipv6)),
+                    });
+                }
+            }
+        }
+        specs
+    }
+}
+
+fn ip_protocol(protocol: Protocol, ipv6: bool) -> Option<u8> {
+    match protocol {
+        Protocol::Tcp => Some(6),
+        Protocol::Udp => Some(17),
+        Protocol::Icmp if ipv6 => Some(58),
+        Protocol::Icmp => Some(1),
+        // Rejected by `ParsedTarget::parse`.
+        Protocol::Other => None,
+    }
+}
+
+/// One WFP filter, independent of the Win32 types that will carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FilterSpec {
+    pub(crate) rule_id: String,
+    pub(crate) block: bool,
+    pub(crate) weight: u64,
+    pub(crate) direction: Direction,
+    pub(crate) ipv6: bool,
+    pub(crate) exe_path: Option<String>,
+    pub(crate) remote: Option<IpNet>,
+    pub(crate) remote_port: Option<u16>,
+    pub(crate) protocol: Option<u8>,
+}
+
+/// Index of the live rule that decides `flow`.
+pub(crate) fn evaluate(
+    rules: &[StoredRule],
+    flow: &Flow,
+    dns: &DomainIndex,
+    now_ms: i64,
+) -> Option<usize> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.is_live(now_ms) && rule.matches(flow, dns))
+        .max_by_key(|(_, rule)| rule.weight())
+        .map(|(index, _)| index)
+}
+
+pub(crate) fn compile(rules: &[StoredRule], dns: &DomainIndex, now_ms: i64) -> Vec<FilterSpec> {
+    rules
+        .iter()
+        .filter(|rule| rule.is_live(now_ms))
+        .flat_map(|rule| rule.compile(dns))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APP: &str = r"C:\Apps\App.exe";
+
+    fn target() -> FirewallRuleTarget {
+        FirewallRuleTarget {
+            exe_path: None,
+            remote_ip: None,
+            remote_cidr: None,
+            domain: None,
+            remote_port: None,
+            protocol: None,
+            direction: None,
+        }
+    }
+
+    fn app() -> FirewallRuleTarget {
+        FirewallRuleTarget {
+            exe_path: Some(APP.into()),
+            ..target()
+        }
+    }
+
+    fn rule(
+        id: &str,
+        action: RuleAction,
+        priority: u16,
+        target: FirewallRuleTarget,
+    ) -> FirewallRule {
+        FirewallRule {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            action,
+            target,
+            priority,
+            notes: None,
+            hit_count: 0,
+            created_at_ms: 0,
+            expires_at_ms: None,
+        }
+    }
+
+    fn stored(
+        id: &str,
+        action: RuleAction,
+        priority: u16,
+        target: FirewallRuleTarget,
+    ) -> StoredRule {
+        StoredRule::new(rule(id, action, priority, target), false).unwrap()
+    }
+
+    fn block(target: FirewallRuleTarget) -> StoredRule {
+        stored("r", RuleAction::Block, 100, target)
+    }
+
+    fn flow(ip: &str, port: u16) -> Flow {
+        Flow::new(APP, Protocol::Tcp, Direction::Outbound, ip, port, None)
+    }
+
+    fn winner<'a>(rules: &'a [StoredRule], flow: &Flow) -> Option<&'a str> {
+        evaluate(rules, flow, &DomainIndex::default(), 0).map(|i| rules[i].rule.id.as_str())
+    }
+
+    fn rejects(target: FirewallRuleTarget) -> bool {
+        matches!(
+            StoredRule::new(rule("r", RuleAction::Block, 1, target), false),
+            Err(FirewallError::InvalidRule(_))
+        )
+    }
+
+    // --- CIDR ---
+
+    #[test]
+    fn cidr_clears_host_bits_and_matches_boundaries() {
+        let net = IpNet::parse_cidr("10.1.2.3/8").unwrap();
+        assert_eq!(net.addr(), "10.0.0.0".parse::<IpAddr>().unwrap());
+        assert!(net.contains("10.255.255.255".parse().unwrap()));
+        assert!(!net.contains("11.0.0.0".parse().unwrap()));
+    }
+
+    #[test]
+    fn cidr_supports_ipv6_and_extreme_prefixes() {
+        let net = IpNet::parse_cidr("2001:db8::/32").unwrap();
+        assert!(net.contains("2001:db8:ffff::1".parse().unwrap()));
+        assert!(!net.contains("2001:db9::".parse().unwrap()));
+
+        let all = IpNet::parse_cidr("0.0.0.0/0").unwrap();
+        assert!(all.contains("255.255.255.255".parse().unwrap()));
+        assert!(!all.contains("::1".parse().unwrap()));
+        assert!(IpNet::parse_cidr("::/0")
+            .unwrap()
+            .contains("ffff::".parse().unwrap()));
+
+        let host = IpNet::parse_cidr("1.2.3.4/32").unwrap();
+        assert!(host.contains("1.2.3.4".parse().unwrap()));
+        assert!(!host.contains("1.2.3.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn cidr_treats_ipv4_mapped_ipv6_as_ipv4() {
+        let net = IpNet::parse_cidr("::ffff:10.0.0.0/104").unwrap();
+        assert_eq!(net, IpNet::parse_cidr("10.0.0.0/8").unwrap());
+        assert!(net.contains("::ffff:10.9.9.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn cidr_rejects_malformed_input() {
+        for bad in [
+            "",
+            "/",
+            "10.0.0.0",
+            "10.0.0.0/",
+            "10.0.0.0/33",
+            "::/129",
+            "10.0.0/8",
+            "10.0.0.0/-1",
+            "10.0.0.0/8/8",
+            "example.com/8",
+        ] {
+            assert!(IpNet::parse_cidr(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    // --- Validation ---
+
+    #[test]
+    fn validation_rejects_targets_that_cannot_work() {
+        assert!(rejects(target()));
+        assert!(rejects(FirewallRuleTarget {
+            exe_path: Some("  ".into()),
+            remote_port: Some(0),
+            ..target()
+        }));
+        assert!(rejects(FirewallRuleTarget {
+            remote_ip: Some("1.2.3".into()),
+            ..target()
+        }));
+        assert!(rejects(FirewallRuleTarget {
+            remote_ip: Some("8.8.8.8".into()),
+            remote_cidr: Some("10.0.0.0/8".into()),
+            ..target()
+        }));
+        assert!(rejects(FirewallRuleTarget {
+            protocol: Some(Protocol::Other),
+            ..app()
+        }));
+        assert!(rejects(FirewallRuleTarget {
+            protocol: Some(Protocol::Icmp),
+            remote_port: Some(80),
+            ..target()
+        }));
+        for domain in [
+            "https://a.test",
+            "a..test",
+            "1.2.3.4",
+            "bücher.test",
+            "*.a.test",
+        ] {
+            assert!(
+                rejects(FirewallRuleTarget {
+                    domain: Some(domain.into()),
+                    ..target()
+                }),
+                "{domain:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_rejects_inbound_ask_rules_and_blank_names() {
+        let inbound = FirewallRuleTarget {
+            direction: Some(Direction::Inbound),
+            ..app()
+        };
+        assert!(StoredRule::new(rule("r", RuleAction::Ask, 1, inbound), false).is_err());
+        let mut unnamed = rule("r", RuleAction::Block, 1, app());
+        unnamed.name = " ".into();
+        assert!(StoredRule::new(unnamed, false).is_err());
+    }
+
+    // --- Matching ---
+
+    #[test]
+    fn matching_requires_every_target_field() {
+        let rules = [block(FirewallRuleTarget {
+            remote_cidr: Some("1.1.1.0/24".into()),
+            remote_port: Some(443),
+            protocol: Some(Protocol::Tcp),
+            direction: Some(Direction::Outbound),
+            ..app()
+        })];
+        assert!(winner(&rules, &flow("1.1.1.1", 443)).is_some());
+        assert!(winner(&rules, &flow("1.1.2.1", 443)).is_none());
+        assert!(winner(&rules, &flow("1.1.1.1", 80)).is_none());
+        let with = |exe, protocol, direction| {
+            winner(
+                &rules,
+                &Flow::new(exe, protocol, direction, "1.1.1.1", 443, None),
+            )
+        };
+        assert!(with(r"C:\other.exe", Protocol::Tcp, Direction::Outbound).is_none());
+        assert!(with(APP, Protocol::Udp, Direction::Outbound).is_none());
+        assert!(with(APP, Protocol::Tcp, Direction::Inbound).is_none());
+    }
+
+    #[test]
+    fn matching_ignores_path_case_slashes_and_ip_notation() {
+        let by_app = [block(app())];
+        let other_case = Flow::new(
+            "c:/apps/APP.EXE",
+            Protocol::Udp,
+            Direction::Inbound,
+            "::1",
+            1,
+            None,
+        );
+        assert!(winner(&by_app, &other_case).is_some());
+
+        let by_ip = [block(FirewallRuleTarget {
+            remote_ip: Some("1.2.3.4".into()),
+            ..target()
+        })];
+        assert!(winner(&by_ip, &flow("::ffff:1.2.3.4", 1)).is_some());
+        assert!(winner(&by_ip, &flow("not an ip", 1)).is_none());
+
+        let link_local = [block(FirewallRuleTarget {
+            remote_ip: Some("fe80::1".into()),
+            ..target()
+        })];
+        assert!(winner(&link_local, &flow("fe80::1%12", 1)).is_some());
+    }
+
+    // --- Precedence ---
+
+    #[test]
+    fn higher_priority_wins_regardless_of_order_and_action() {
+        let mut rules = vec![
+            stored("block", RuleAction::Block, 100, app()),
+            stored("allow", RuleAction::Allow, 200, app()),
+            stored("ask", RuleAction::Ask, 150, app()),
+        ];
+        assert_eq!(winner(&rules, &flow("1.1.1.1", 443)), Some("allow"));
+        rules.reverse();
+        assert_eq!(winner(&rules, &flow("1.1.1.1", 443)), Some("allow"));
+    }
+
+    #[test]
+    fn equal_priority_ranks_block_allow_session_ask() {
+        let session = |id, action| StoredRule::new(rule(id, action, 100, app()), true).unwrap();
+        let mut rules = vec![
+            stored("block", RuleAction::Block, 100, app()),
+            stored("allow", RuleAction::Allow, 100, app()),
+            session("session-block", RuleAction::Block),
+            session("session-allow", RuleAction::Allow),
+            stored("ask", RuleAction::Ask, 100, app()),
+        ];
+        while !rules.is_empty() {
+            let expected = rules[0].rule.id.clone();
+            assert_eq!(
+                winner(&rules, &flow("1.1.1.1", 443)),
+                Some(expected.as_str())
+            );
+            rules.remove(0);
+        }
+    }
+
+    #[test]
+    fn priority_always_outweighs_the_tie_breaker() {
+        let low = stored("low", RuleAction::Block, 99, app());
+        let high = stored("high", RuleAction::Ask, 100, app());
+        assert!(high.weight() > low.weight());
+        let max = stored("max", RuleAction::Block, u16::MAX, app());
+        assert!(max.weight() > high.weight());
+    }
+
+    #[test]
+    fn disabled_and_expired_rules_neither_match_nor_compile() {
+        let mut disabled = block(app());
+        disabled.rule.enabled = false;
+        let mut expired = block(app());
+        expired.rule.expires_at_ms = Some(1_000);
+        let rules = [disabled, expired];
+        let dns = DomainIndex::default();
+        let flow = flow("1.1.1.1", 443);
+
+        assert_eq!(evaluate(&rules, &flow, &dns, 999), Some(1));
+        assert_eq!(evaluate(&rules, &flow, &dns, 1_000), None);
+        assert!(!compile(&rules, &dns, 999).is_empty());
+        assert!(compile(&rules, &dns, 1_000).is_empty());
+    }
+
+    #[test]
+    fn ask_rules_only_match_outbound_and_compile_to_nothing() {
+        let rules = [stored("ask", RuleAction::Ask, 100, app())];
+        let inbound = Flow::new(APP, Protocol::Tcp, Direction::Inbound, "1.1.1.1", 1, None);
+        assert_eq!(winner(&rules, &inbound), None);
+        assert_eq!(winner(&rules, &flow("1.1.1.1", 1)), Some("ask"));
+        assert!(compile(&rules, &DomainIndex::default(), 0).is_empty());
+    }
+
+    // --- Compilation ---
+
+    #[test]
+    fn app_rule_covers_both_directions_and_families() {
+        let specs = block(app()).compile(&DomainIndex::default());
+        let layers: Vec<_> = specs.iter().map(|s| (s.direction, s.ipv6)).collect();
+        assert_eq!(
+            layers,
+            [
+                (Direction::Outbound, false),
+                (Direction::Outbound, true),
+                (Direction::Inbound, false),
+                (Direction::Inbound, true),
+            ]
+        );
+        assert!(specs
+            .iter()
+            .all(|s| s.block && s.exe_path.as_deref() == Some(r"c:\apps\app.exe")));
+    }
+
+    #[test]
+    fn address_rule_uses_only_its_own_family() {
+        let specs = block(FirewallRuleTarget {
+            remote_cidr: Some("2001:db8::/32".into()),
+            remote_port: Some(53),
+            protocol: Some(Protocol::Udp),
+            direction: Some(Direction::Outbound),
+            ..target()
+        })
+        .compile(&DomainIndex::default());
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].ipv6);
+        assert_eq!(specs[0].remote_port, Some(53));
+        assert_eq!(specs[0].protocol, Some(17));
+        assert_eq!(specs[0].remote.unwrap().prefix(), 32);
+    }
+
+    #[test]
+    fn icmp_uses_the_protocol_number_of_each_family() {
+        let specs = block(FirewallRuleTarget {
+            protocol: Some(Protocol::Icmp),
+            direction: Some(Direction::Outbound),
+            ..target()
+        })
+        .compile(&DomainIndex::default());
+        let protocols: Vec<_> = specs.iter().map(|s| (s.ipv6, s.protocol)).collect();
+        assert_eq!(protocols, [(false, Some(1)), (true, Some(58))]);
+    }
+
+    #[test]
+    fn domain_rule_expands_to_resolved_addresses_within_its_cidr() {
+        let ips = ["1.1.1.1", "9.9.9.9", "2001:db8::1"].map(|s| s.parse().unwrap());
+        let mut dns = DomainIndex::default();
+        let by_domain = block(FirewallRuleTarget {
+            domain: Some("Ads.Test.".into()),
+            direction: Some(Direction::Outbound),
+            ..target()
+        });
+        assert!(by_domain.compile(&dns).is_empty());
+
+        dns.record("ads.test", &ips, |_| false);
+        let remotes: Vec<_> = by_domain
+            .compile(&dns)
+            .iter()
+            .map(|s| (s.ipv6, s.remote.unwrap().addr()))
+            .collect();
+        assert_eq!(remotes, [(false, ips[0]), (false, ips[1]), (true, ips[2])]);
+
+        let within = block(FirewallRuleTarget {
+            domain: Some("ads.test".into()),
+            remote_cidr: Some("1.1.1.0/24".into()),
+            direction: Some(Direction::Outbound),
+            ..target()
+        });
+        assert_eq!(within.compile(&dns).len(), 1);
+    }
+
+    #[test]
+    fn domain_rule_matches_by_name_or_resolved_address() {
+        let rules = [block(FirewallRuleTarget {
+            domain: Some("ads.test".into()),
+            ..target()
+        })];
+        let mut dns = DomainIndex::default();
+        dns.record("ads.test", &["1.1.1.1".parse().unwrap()], |_| false);
+        let hit = |ip, domain| {
+            let flow = Flow::new(APP, Protocol::Tcp, Direction::Outbound, ip, 443, domain);
+            evaluate(&rules, &flow, &dns, 0).is_some()
+        };
+        assert!(hit("2.2.2.2", Some("ADS.test")));
+        assert!(hit("1.1.1.1", None));
+        assert!(!hit("2.2.2.2", Some("sub.ads.test")));
+        assert!(!hit("2.2.2.2", None));
+    }
+}

@@ -1,0 +1,662 @@
+//! Engine and Ask-to-Connect tests against a fake filter backend.
+
+use crate::engine::{FilterBackend, OpenBackend};
+use crate::rules::FilterSpec;
+use crate::*;
+use aegis_types::{
+    ConnectionRecord, Direction, FirewallRuleTarget, ProcessInfo, Protocol, RuleAction,
+};
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+const APP: &str = r"C:\Apps\App.exe";
+const SESSION_ABORTED: u32 = 0x8032_0010;
+const ACCESS_DENIED: u32 = 5;
+
+/// What the fake filter engine sees; `sync_errors` and `open_errors` are consumed one per call.
+#[derive(Default)]
+struct Fake {
+    filters: Vec<FilterSpec>,
+    missing_exe: Option<String>,
+    sync_errors: Vec<u32>,
+    open_errors: Vec<u32>,
+    opened: usize,
+    syncs: usize,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+struct FakeBackend(Shared);
+
+fn wfp_error(code: u32) -> FirewallError {
+    FirewallError::Wfp {
+        operation: "fake",
+        code,
+        message: String::new(),
+    }
+}
+
+impl FilterBackend for FakeBackend {
+    fn sync(&mut self, desired: &[FilterSpec]) -> Result<BTreeSet<String>, FirewallError> {
+        let mut fake = self.0.lock().unwrap();
+        fake.syncs += 1;
+        if let Some(code) = fake.sync_errors.pop() {
+            return Err(wfp_error(code));
+        }
+        let (skipped, active) = desired
+            .iter()
+            .cloned()
+            .partition::<Vec<_>, _>(|s| s.exe_path.is_some() && s.exe_path == fake.missing_exe);
+        fake.filters = active;
+        Ok(skipped.into_iter().map(|s| s.rule_id).collect())
+    }
+}
+
+impl Drop for FakeBackend {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().filters.clear();
+    }
+}
+
+fn config(rules: Vec<FirewallRule>) -> FirewallConfig {
+    FirewallConfig {
+        is_elevated: true,
+        enabled: true,
+        ask_to_connect_enabled: true,
+        rules,
+    }
+}
+
+fn start_with(config: FirewallConfig, fake: Fake) -> (AegisFirewall, Shared) {
+    let shared = Arc::new(Mutex::new(fake));
+    let handle = shared.clone();
+    let open: OpenBackend = Box::new(move || {
+        let mut fake = handle.lock().unwrap();
+        if let Some(code) = fake.open_errors.pop() {
+            return Err(wfp_error(code));
+        }
+        fake.opened += 1;
+        Ok(Box::new(FakeBackend(handle.clone())))
+    });
+    (AegisFirewall::with_backend(config, open), shared)
+}
+
+fn start() -> (AegisFirewall, Shared) {
+    start_with(config(Vec::new()), Fake::default())
+}
+
+fn filters(fake: &Shared) -> usize {
+    fake.lock().unwrap().filters.len()
+}
+
+fn target() -> FirewallRuleTarget {
+    FirewallRuleTarget {
+        exe_path: None,
+        remote_ip: None,
+        remote_cidr: None,
+        domain: None,
+        remote_port: None,
+        protocol: None,
+        direction: Some(Direction::Outbound),
+    }
+}
+
+fn app() -> FirewallRuleTarget {
+    FirewallRuleTarget {
+        exe_path: Some(APP.into()),
+        ..target()
+    }
+}
+
+fn domain(name: &str) -> FirewallRuleTarget {
+    FirewallRuleTarget {
+        domain: Some(name.into()),
+        ..target()
+    }
+}
+
+fn request(action: RuleAction, target: FirewallRuleTarget) -> CreateFirewallRuleRequest {
+    CreateFirewallRuleRequest {
+        name: "rule".into(),
+        action,
+        target,
+        priority: None,
+        notes: None,
+        expires_at_ms: None,
+    }
+}
+
+fn saved_rule(id: &str, target: FirewallRuleTarget) -> FirewallRule {
+    FirewallRule {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        action: RuleAction::Block,
+        target,
+        priority: 100,
+        notes: None,
+        hit_count: 0,
+        created_at_ms: 0,
+        expires_at_ms: None,
+    }
+}
+
+fn connection(ip: &str, domain: Option<&str>) -> ConnectionRecord {
+    ConnectionRecord {
+        id: "c".into(),
+        process: ProcessInfo {
+            pid: 1,
+            name: "App.exe".into(),
+            exe_path: APP.into(),
+            publisher: None,
+            is_signed: false,
+            icon_base64: None,
+        },
+        protocol: Protocol::Tcp,
+        direction: Direction::Outbound,
+        local_ip: "192.168.0.2".into(),
+        local_port: 50_000,
+        remote_ip: ip.into(),
+        remote_port: 443,
+        domain: domain.map(Into::into),
+        geo: None,
+        bytes_sent: 0,
+        bytes_received: 0,
+        upload_bps: 0,
+        download_bps: 0,
+        action: RuleAction::Allow,
+        first_seen_ms: 0,
+        last_seen_ms: 0,
+        is_active: true,
+    }
+}
+
+fn answer(
+    prompt_id: &str,
+    action: RuleAction,
+    scope: &str,
+    remember: bool,
+) -> AskToConnectDecision {
+    AskToConnectDecision {
+        prompt_id: prompt_id.into(),
+        action,
+        remember,
+        scope: scope.into(),
+    }
+}
+
+fn ips(list: &[&str]) -> Vec<IpAddr> {
+    list.iter().map(|ip| ip.parse().unwrap()).collect()
+}
+
+fn firewall_error(error: anyhow::Error) -> FirewallError {
+    error.downcast().unwrap()
+}
+
+/// Raises one prompt and returns its id.
+fn prompt(firewall: &AegisFirewall, conn: &ConnectionRecord) -> String {
+    assert_eq!(firewall.observe_connection(conn).action, RuleAction::Ask);
+    firewall.pending_prompts().last().unwrap().prompt_id.clone()
+}
+
+// --- Rule management and enforcement ---
+
+#[test]
+fn rule_changes_are_applied_immediately() {
+    let (firewall, fake) = start();
+    let rule = firewall
+        .add_rule(request(RuleAction::Block, app()))
+        .unwrap();
+    assert_eq!(rule.priority, 100);
+    assert_eq!(filters(&fake), 2);
+
+    assert!(!firewall.toggle_rule(&rule.id, false).unwrap().enabled);
+    assert_eq!(filters(&fake), 0);
+    firewall.toggle_rule(&rule.id, true).unwrap();
+    assert_eq!(filters(&fake), 2);
+
+    firewall.delete_rule(&rule.id).unwrap();
+    assert_eq!(filters(&fake), 0);
+    assert!(firewall.list_rules().is_empty());
+}
+
+#[test]
+fn unknown_and_invalid_rules_are_structured_errors() {
+    let (firewall, _) = start();
+    let not_found = FirewallError::RuleNotFound("x".into());
+    assert_eq!(
+        firewall_error(firewall.toggle_rule("x", true).unwrap_err()),
+        not_found
+    );
+    assert_eq!(
+        firewall_error(firewall.delete_rule("x").unwrap_err()),
+        not_found
+    );
+    let empty = FirewallRuleTarget {
+        direction: None,
+        ..target()
+    };
+    let error = firewall.add_rule(request(RuleAction::Block, empty));
+    assert!(matches!(
+        firewall_error(error.unwrap_err()),
+        FirewallError::InvalidRule(_)
+    ));
+    assert!(firewall.list_rules().is_empty());
+}
+
+#[test]
+fn rules_are_listed_by_precedence() {
+    let (firewall, _) = start();
+    for priority in [10, 300, 200] {
+        let mut req = request(RuleAction::Block, app());
+        req.priority = Some(priority);
+        firewall.add_rule(req).unwrap();
+    }
+    let listed: Vec<_> = firewall.list_rules().iter().map(|r| r.priority).collect();
+    assert_eq!(listed, [300, 200, 10]);
+}
+
+#[test]
+fn disabling_removes_all_filters_and_enabling_restores_them() {
+    let (firewall, fake) = start_with(config(vec![saved_rule("r", app())]), Fake::default());
+    assert_eq!(filters(&fake), 2);
+
+    firewall.set_enabled(false).unwrap();
+    assert!(!firewall.is_enabled());
+    assert_eq!(filters(&fake), 0);
+    assert_eq!(firewall.enforcement_status(), EnforcementStatus::Disabled);
+    let verdict = firewall.observe_connection(&connection("1.1.1.1", None));
+    assert_eq!(verdict.action, RuleAction::Allow);
+
+    firewall.set_enabled(true).unwrap();
+    assert_eq!(filters(&fake), 2);
+}
+
+#[test]
+fn dropping_the_firewall_removes_its_filters() {
+    let (firewall, fake) = start_with(config(vec![saved_rule("r", app())]), Fake::default());
+    assert_eq!(filters(&fake), 2);
+    drop(firewall);
+    assert_eq!(filters(&fake), 0);
+}
+
+#[test]
+fn rejected_change_is_rolled_back() {
+    let (firewall, fake) = start_with(config(vec![saved_rule("r", app())]), Fake::default());
+    fake.lock().unwrap().sync_errors = vec![ACCESS_DENIED];
+
+    let error = firewall.add_rule(request(RuleAction::Block, domain("a.test")));
+    assert_eq!(firewall_error(error.unwrap_err()), wfp_error(ACCESS_DENIED));
+    assert_eq!(firewall.list_rules().len(), 1);
+    assert_eq!(filters(&fake), 2);
+    let status = firewall.enforcement_status();
+    assert!(matches!(status, EnforcementStatus::Active { .. }));
+}
+
+#[test]
+fn lost_session_is_reopened_with_all_filters() {
+    let (firewall, fake) = start_with(config(vec![saved_rule("r", app())]), Fake::default());
+    fake.lock().unwrap().sync_errors = vec![SESSION_ABORTED];
+    firewall.maintain().unwrap();
+    assert_eq!(fake.lock().unwrap().opened, 2);
+    assert_eq!(filters(&fake), 2);
+}
+
+#[test]
+fn unavailable_engine_is_reported_and_retried() {
+    let broken = Fake {
+        open_errors: vec![ACCESS_DENIED],
+        ..Fake::default()
+    };
+    let (firewall, fake) = start_with(config(vec![saved_rule("r", app())]), broken);
+    let status = firewall.enforcement_status();
+    assert!(matches!(status, EnforcementStatus::Unavailable { .. }));
+    assert_eq!(firewall.list_rules().len(), 1);
+
+    firewall.maintain().unwrap();
+    assert_eq!(filters(&fake), 2);
+    let status = firewall.enforcement_status();
+    assert!(matches!(status, EnforcementStatus::Active { .. }));
+}
+
+#[test]
+fn invalid_stored_and_missing_executables_are_reported_not_fatal() {
+    let invalid = saved_rule(
+        "invalid",
+        FirewallRuleTarget {
+            remote_cidr: Some("nonsense".into()),
+            ..target()
+        },
+    );
+    let fake = Fake {
+        missing_exe: Some(APP.to_lowercase()),
+        ..Fake::default()
+    };
+    let rules = vec![invalid, saved_rule("missing", app())];
+    let (firewall, fake) = start_with(config(rules), fake);
+    let skipped = |ids: &[&str]| EnforcementStatus::Active {
+        skipped_rule_ids: ids.iter().map(|id| id.to_string()).collect(),
+    };
+    assert_eq!(
+        firewall.enforcement_status(),
+        skipped(&["invalid", "missing"])
+    );
+
+    fake.lock().unwrap().missing_exe = None;
+    firewall.maintain().unwrap();
+    assert_eq!(firewall.enforcement_status(), skipped(&["invalid"]));
+    assert_eq!(filters(&fake), 2);
+}
+
+#[test]
+fn expired_rules_lose_their_filters_on_maintain() {
+    let (firewall, fake) = start();
+    let mut req = request(RuleAction::Block, app());
+    req.expires_at_ms = Some(chrono::Utc::now().timestamp_millis() + 300);
+    firewall.add_rule(req).unwrap();
+    assert_eq!(filters(&fake), 2);
+
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    firewall.maintain().unwrap();
+    assert_eq!(filters(&fake), 0);
+    assert_eq!(firewall.list_rules().len(), 1);
+}
+
+#[test]
+fn non_elevated_mode_manages_and_evaluates_without_touching_wfp() {
+    let dry_run = FirewallConfig {
+        is_elevated: false,
+        ..config(vec![saved_rule("r", app())])
+    };
+    let (firewall, fake) = start_with(dry_run, Fake::default());
+    assert_eq!(
+        firewall.enforcement_status(),
+        EnforcementStatus::NotElevated
+    );
+
+    let verdict = firewall.observe_connection(&connection("1.1.1.1", None));
+    assert_eq!(verdict.action, RuleAction::Block);
+    assert_eq!(verdict.rule_id.as_deref(), Some("r"));
+    assert_eq!(firewall.list_rules()[0].hit_count, 1);
+
+    firewall
+        .add_rule(request(RuleAction::Block, domain("a.test")))
+        .unwrap();
+    firewall
+        .on_dns_resolved("a.test", &ips(&["1.1.1.1"]))
+        .unwrap();
+    firewall.set_enabled(false).unwrap();
+    firewall.set_enabled(true).unwrap();
+    firewall.maintain().unwrap();
+    assert_eq!(fake.lock().unwrap().opened, 0);
+}
+
+// --- Dynamic domain expansion ---
+
+#[test]
+fn dns_answers_extend_domain_rules() {
+    let (firewall, fake) = start();
+    firewall
+        .add_rule(request(RuleAction::Block, domain("ads.test")))
+        .unwrap();
+    assert_eq!(filters(&fake), 0);
+
+    firewall
+        .on_dns_resolved("ADS.test.", &ips(&["1.1.1.1", "2001:db8::1"]))
+        .unwrap();
+    assert_eq!(filters(&fake), 2);
+    firewall
+        .on_dns_resolved("ads.test", &ips(&["1.1.1.2"]))
+        .unwrap();
+    assert_eq!(filters(&fake), 3);
+}
+
+#[test]
+fn dns_answers_seen_before_the_rule_are_used() {
+    let (firewall, fake) = start();
+    firewall
+        .on_dns_resolved("ads.test", &ips(&["1.1.1.1"]))
+        .unwrap();
+    firewall
+        .add_rule(request(RuleAction::Block, domain("ads.test")))
+        .unwrap();
+    assert_eq!(filters(&fake), 1);
+}
+
+#[test]
+fn irrelevant_dns_answers_do_not_touch_wfp() {
+    let (firewall, fake) = start();
+    firewall
+        .add_rule(request(RuleAction::Block, domain("ads.test")))
+        .unwrap();
+    let answer = ips(&["1.1.1.1"]);
+    firewall.on_dns_resolved("ads.test", &answer).unwrap();
+    let before = fake.lock().unwrap().syncs;
+
+    firewall.on_dns_resolved("ads.test", &answer).unwrap();
+    firewall.on_dns_resolved("other.test", &answer).unwrap();
+    assert_eq!(fake.lock().unwrap().syncs, before);
+    assert!(firewall.on_dns_resolved("not a name", &answer).is_err());
+}
+
+// --- Ask-to-Connect ---
+
+#[test]
+fn unknown_app_prompts_once_per_endpoint() {
+    let (firewall, _) = start();
+    let mut events = firewall.subscribe_prompts();
+    let cdn = connection("1.1.1.1", Some("cdn.test"));
+    prompt(&firewall, &cdn);
+    prompt(&firewall, &cdn);
+    prompt(&firewall, &connection("1.1.1.2", Some("cdn.test")));
+    assert_eq!(firewall.pending_prompts().len(), 1);
+
+    prompt(&firewall, &connection("2.2.2.2", None));
+    let mut other_port = cdn.clone();
+    other_port.remote_port = 80;
+    prompt(&firewall, &other_port);
+
+    let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(emitted, firewall.pending_prompts());
+    assert_eq!(emitted.len(), 3);
+}
+
+#[test]
+fn no_prompt_without_need() {
+    let (firewall, _) = start();
+    let conn = connection("1.1.1.1", None);
+
+    let mut inbound = conn.clone();
+    inbound.direction = Direction::Inbound;
+    let verdict = firewall.observe_connection(&inbound);
+    assert_eq!(verdict.action, RuleAction::Allow);
+
+    let mut unidentified = conn.clone();
+    unidentified.process.exe_path.clear();
+    firewall.observe_connection(&unidentified);
+    assert!(firewall.pending_prompts().is_empty());
+
+    firewall.set_ask_to_connect_enabled(false);
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!(verdict.action, RuleAction::Allow);
+
+    firewall.set_ask_to_connect_enabled(true);
+    firewall
+        .add_rule(request(RuleAction::Allow, app()))
+        .unwrap();
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!(verdict.action, RuleAction::Allow);
+    assert!(firewall.pending_prompts().is_empty());
+}
+
+#[test]
+fn queue_is_bounded() {
+    let (firewall, _) = start();
+    for n in 0..150 {
+        firewall.observe_connection(&connection(&format!("10.0.0.{n}"), None));
+    }
+    assert_eq!(firewall.pending_prompts().len(), 100);
+}
+
+#[test]
+fn remembered_app_answer_creates_a_listed_rule_and_clears_the_queue() {
+    let (firewall, fake) = start();
+    let conn = connection("1.1.1.1", None);
+    let id = prompt(&firewall, &conn);
+    prompt(&firewall, &connection("2.2.2.2", None));
+
+    let rule = firewall
+        .resolve_prompt(answer(&id, RuleAction::Block, "app", true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.target, app());
+    assert_eq!(firewall.list_rules(), std::slice::from_ref(&rule));
+    assert_eq!(filters(&fake), 2);
+    assert!(firewall.pending_prompts().is_empty());
+
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!(verdict.action, RuleAction::Block);
+    assert_eq!(verdict.rule_id, Some(rule.id));
+}
+
+#[test]
+fn session_answer_is_enforced_but_neither_returned_nor_listed() {
+    let (firewall, fake) = start();
+    let conn = connection("1.1.1.1", None);
+    let id = prompt(&firewall, &conn);
+    let rule = firewall
+        .resolve_prompt(answer(&id, RuleAction::Block, "app", false))
+        .unwrap();
+    assert_eq!(rule, None);
+    assert!(firewall.list_rules().is_empty());
+    assert_eq!(filters(&fake), 2);
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!(verdict.action, RuleAction::Block);
+    let session_id = verdict.rule_id.unwrap();
+    assert!(firewall.delete_rule(&session_id).is_err());
+}
+
+#[test]
+fn endpoint_answer_covers_only_that_endpoint_and_is_effective_at_once() {
+    let (firewall, fake) = start();
+    let conn = connection("1.1.1.1", Some("api.test"));
+    let id = prompt(&firewall, &conn);
+    prompt(&firewall, &connection("2.2.2.2", None));
+
+    let rule = firewall
+        .resolve_prompt(answer(&id, RuleAction::Block, "endpoint", true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.target.domain.as_deref(), Some("api.test"));
+    assert_eq!(rule.target.remote_ip, None);
+    assert_eq!(rule.target.remote_port, Some(443));
+    assert_eq!(rule.target.protocol, Some(Protocol::Tcp));
+    // No DNS answer was observed, yet the prompted address is filtered.
+    assert_eq!(filters(&fake), 1);
+    assert_eq!(firewall.pending_prompts().len(), 1);
+
+    let elsewhere = firewall.observe_connection(&connection("3.3.3.3", None));
+    assert_eq!(elsewhere.action, RuleAction::Ask);
+}
+
+#[test]
+fn endpoint_answer_without_domain_uses_the_address() {
+    let (firewall, _) = start();
+    let mut ping = connection("1.1.1.1", None);
+    ping.protocol = Protocol::Icmp;
+    ping.remote_port = 8;
+    let id = prompt(&firewall, &ping);
+    let rule = firewall
+        .resolve_prompt(answer(&id, RuleAction::Allow, "endpoint", true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.target.remote_ip.as_deref(), Some("1.1.1.1"));
+    assert_eq!(rule.target.remote_port, None);
+    let verdict = firewall.observe_connection(&ping);
+    assert_eq!(verdict.action, RuleAction::Allow);
+}
+
+#[test]
+fn answering_ask_dismisses_until_the_next_connection() {
+    let (firewall, _) = start();
+    let conn = connection("1.1.1.1", None);
+    let id = prompt(&firewall, &conn);
+    let rule = firewall
+        .resolve_prompt(answer(&id, RuleAction::Ask, "app", true))
+        .unwrap();
+    assert_eq!(rule, None);
+    assert!(firewall.pending_prompts().is_empty());
+    assert_ne!(prompt(&firewall, &conn), id);
+}
+
+#[test]
+fn prompts_can_be_answered_only_once() {
+    let (firewall, _) = start();
+    let id = prompt(&firewall, &connection("1.1.1.1", None));
+    let decision = answer(&id, RuleAction::Allow, "app", true);
+    firewall.resolve_prompt(decision.clone()).unwrap();
+    assert_eq!(
+        firewall_error(firewall.resolve_prompt(decision).unwrap_err()),
+        FirewallError::PromptNotFound(id)
+    );
+    assert_eq!(firewall.list_rules().len(), 1);
+}
+
+#[test]
+fn failed_answers_keep_the_prompt_pending() {
+    let (firewall, fake) = start();
+    let id = prompt(&firewall, &connection("1.1.1.1", None));
+
+    let error = firewall.resolve_prompt(answer(&id, RuleAction::Allow, "galaxy", true));
+    assert_eq!(
+        firewall_error(error.unwrap_err()),
+        FirewallError::InvalidScope("galaxy".into())
+    );
+
+    fake.lock().unwrap().sync_errors = vec![ACCESS_DENIED];
+    let decision = answer(&id, RuleAction::Block, "app", true);
+    assert!(firewall.resolve_prompt(decision.clone()).is_err());
+    assert!(firewall.list_rules().is_empty());
+    assert_eq!(firewall.pending_prompts().len(), 1);
+
+    assert!(firewall.resolve_prompt(decision).unwrap().is_some());
+    assert!(firewall.pending_prompts().is_empty());
+}
+
+#[test]
+fn answers_override_the_ask_rule_that_raised_the_prompt() {
+    let (firewall, _) = start();
+    firewall.set_ask_to_connect_enabled(false);
+    let mut ask = request(RuleAction::Ask, app());
+    ask.priority = Some(u16::MAX);
+    firewall.add_rule(ask).unwrap();
+
+    let conn = connection("1.1.1.1", None);
+    let id = prompt(&firewall, &conn);
+    firewall
+        .resolve_prompt(answer(&id, RuleAction::Allow, "app", false))
+        .unwrap();
+    let verdict = firewall.observe_connection(&conn);
+    assert_eq!(verdict.action, RuleAction::Allow);
+}
+
+#[test]
+fn new_rules_and_disabling_settle_pending_prompts() {
+    let (firewall, _) = start();
+    prompt(&firewall, &connection("1.1.1.1", None));
+    prompt(&firewall, &connection("2.2.2.2", None));
+    firewall
+        .add_rule(request(
+            RuleAction::Allow,
+            FirewallRuleTarget {
+                remote_ip: Some("1.1.1.1".into()),
+                ..target()
+            },
+        ))
+        .unwrap();
+    assert_eq!(firewall.pending_prompts().len(), 1);
+
+    firewall.set_enabled(false).unwrap();
+    assert!(firewall.pending_prompts().is_empty());
+}
